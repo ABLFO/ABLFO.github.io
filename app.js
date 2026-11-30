@@ -530,8 +530,10 @@ const STAGE_HTML = `
         <div class="wheel-hub"><span class="hub-lab">Prize</span><span class="hub-no" id="wheelHub"></span></div>
         <svg class="wheel-pointer" id="wheelPtr" viewBox="0 0 60 72"><path d="M30 70 L6 12 Q4 4 12 4 L48 4 Q56 4 54 12 Z" fill="#e9c46a" stroke="#081239" stroke-width="3" stroke-linejoin="round"/><circle cx="30" cy="17" r="6" fill="#fff6d0"/></svg>
       </div>
-      <div class="st-name" id="stName" aria-live="polite"></div>
-      <div class="st-count" id="stCount"></div>
+      <div class="plaque">
+        <div class="st-name" id="stName" aria-live="polite"></div>
+        <div class="st-count" id="stCount"></div>
+      </div>
     </div>
     <div class="st-side">
       <svg class="menorah" id="menorah" viewBox="0 0 520 220" aria-hidden="true"></svg>
@@ -1177,8 +1179,8 @@ function closeStage() {
   if (stage.operator) refresh();
 }
 /* ---------- The wheel ----------
-   Every ticket in the drawing is a slice of the wheel, in ticket order, so each person's slice is as wide as the
-   tickets they hold. The wheel's angle is worked out from the clock alone, so every screen watching shows the same
+   Every ticket in the drawing is its own equal slice of the wheel, in ticket order, so a person with five tickets
+   has five slices. The wheel's angle is worked out from the clock alone, so every screen watching shows the same
    spin, and it comes to rest with the pointer on the ticket the draw already picked. It only shows the result. */
 const WHEEL_COLORS = [["#16297a", "#f5f1e6"], ["#e9c46a", "#081239"], ["#2c50c4", "#f5f1e6"], ["#c9a24a", "#081239"]];
 const W = { total: 0, names: null, runs: [], runIdx: null, known: 0, deco: true, win: 0, lit: false, phase: 0, theta: 0 };
@@ -1187,11 +1189,7 @@ function wheelFrom(total, list) {
   const names = new Array(total + 1).fill(null); let known = 0;
   if (list) for (const x of list) if (x.t >= 1 && x.t <= total && names[x.t] == null) { names[x.t] = x.n; known++; }
   const runs = [], runIdx = new Int32Array(total + 1);
-  for (let t = 1; t <= total; t++) {
-    const r = runs[runs.length - 1];
-    if (r && r.n === names[t]) r.to = t; else runs.push({ from: t, to: t, n: names[t] });
-    runIdx[t] = runs.length - 1;
-  }
+  for (let t = 1; t <= total; t++) { runs.push({ from: t, to: t, n: names[t] }); runIdx[t] = t - 1; }   // one equal slice per ticket
   Object.assign(W, { total, names, runs, runIdx, known, deco: false });
   drawWheel();
 }

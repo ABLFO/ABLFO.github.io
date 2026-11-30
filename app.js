@@ -25,11 +25,11 @@ const PRIZES = {
 const NIGHTS = [
   { n: 1, prize: 8, light: "Fri, Dec 4", draw: "Motzei Shabbos, Dec 5" },
   { n: 2, prize: 7, light: "Motzei Shabbos, Dec 5", draw: "Motzei Shabbos, Dec 5" },
-  { n: 3, prize: 6, light: "Sun, Dec 6", draw: "Mon morning, Dec 7" },
-  { n: 4, prize: 5, light: "Mon, Dec 7", draw: "Tue morning, Dec 8" },
-  { n: 5, prize: 4, light: "Tue, Dec 8", draw: "Wed morning, Dec 9" },
-  { n: 6, prize: 3, light: "Wed, Dec 9", draw: "Thu morning, Dec 10" },
-  { n: 7, prize: 2, light: "Thu, Dec 10", draw: "Fri morning, Dec 11" },
+  { n: 3, prize: 6, light: "Sun, Dec 6", draw: "Mon, Dec 7, during the school day" },
+  { n: 4, prize: 5, light: "Mon, Dec 7", draw: "Tue, Dec 8, during the school day" },
+  { n: 5, prize: 4, light: "Tue, Dec 8", draw: "Wed, Dec 9, during the school day" },
+  { n: 6, prize: 3, light: "Wed, Dec 9", draw: "Thu, Dec 10, during the school day" },
+  { n: 7, prize: 2, light: "Thu, Dec 10", draw: "Fri, Dec 11, during the school day" },
   { n: 8, prize: 1, light: "Fri, Dec 11", draw: "Motzei Shabbos, Dec 12" },
 ];
 const NIGHT_OF = Object.fromEntries(NIGHTS.map(N => [N.prize, N.n]));

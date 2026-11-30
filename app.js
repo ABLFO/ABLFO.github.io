@@ -528,7 +528,8 @@ const STAGE_HTML = `
         <canvas class="wheel-slices" id="wheelCv"></canvas>
         <canvas class="wheel-rim" id="wheelRim"></canvas>
         <div class="wheel-hub"><span class="hub-lab">Prize</span><span class="hub-no" id="wheelHub"></span></div>
-        <svg class="wheel-pointer" id="wheelPtr" viewBox="0 0 60 72"><path d="M30 70 L6 12 Q4 4 12 4 L48 4 Q56 4 54 12 Z" fill="#e9c46a" stroke="#081239" stroke-width="3" stroke-linejoin="round"/><circle cx="30" cy="17" r="6" fill="#fff6d0"/></svg>
+        <canvas class="wheel-lens" id="wheelLens"></canvas>
+        <svg class="wheel-pointer" id="wheelPtr" viewBox="0 0 72 60"><path d="M2 30 L60 6 Q68 4 68 12 L68 48 Q68 56 60 54 Z" fill="#e9c46a" stroke="#081239" stroke-width="3" stroke-linejoin="round"/><circle cx="55" cy="30" r="6" fill="#fff6d0"/></svg>
       </div>
       <div class="plaque">
         <div class="st-name" id="stName" aria-live="polite"></div>
@@ -1199,6 +1200,11 @@ function wheelDeco() {
   Object.assign(W, { total: 24, names: null, runs, runIdx: null, known: 0, deco: true, win: 0, lit: false });
   drawWheel();
 }
+function wheelColor(i, n) {
+  let c = i % WHEEL_COLORS.length;
+  if (n > 1 && i === n - 1 && c === 0) c = 2;   // the last slice never matches the first
+  return WHEEL_COLORS[c];
+}
 function wheelFont() { return 'Inter, "Helvetica Neue", Arial, sans-serif'; }
 function fitText(ctx, text, max) {
   if (ctx.measureText(text).width <= max) return text;
@@ -1219,11 +1225,7 @@ function drawWheel() {
   const ctx = cv.getContext("2d"), R = px / 2, rs = R * 0.935;
   ctx.setTransform(1, 0, 0, 1, R, R); ctx.clearRect(-R, -R, px, px);
   const step = Math.PI * 2 / W.total, n = W.runs.length, k = px / 600, dpr = px / Math.max(1, $("wheel").clientWidth);
-  const color = i => {
-    let c = i % WHEEL_COLORS.length;
-    if (n > 1 && i === n - 1 && c === 0) c = 2;   // the last slice never matches the first
-    return WHEEL_COLORS[c];
-  };
+  const color = i => wheelColor(i, n);
   const slice = (r, fill) => {
     const a0 = (r.from - 1) * step - Math.PI / 2, a1 = r.to * step - Math.PI / 2;
     ctx.beginPath(); ctx.moveTo(0, 0); ctx.arc(0, 0, rs, a0, a1); ctx.closePath();
@@ -1234,9 +1236,9 @@ function drawWheel() {
     if (!r.n) return;
     const span = (r.to - r.from + 1) * step, rOut = rs * 0.91, hub = R * 0.22;
     const font = Math.min(R * 0.068, span * rOut * 0.8);
-    if (font < 7 * dpr) return;   // too thin to read: the name under the wheel carries it
+    if (font < 3 * dpr) return;   // names this small only show as texture; the lens and the plaque make them readable
     const rin = Math.max(hub, font / (span * 0.9)), max = rOut - rin;
-    if (max < font * 2.2) return;
+    if (max < font * 2) return;
     ctx.save(); ctx.rotate(mid);
     ctx.font = `600 ${font}px ${wheelFont()}`; ctx.fillStyle = ink; ctx.textAlign = "right"; ctx.textBaseline = "middle";
     ctx.fillText(fitText(ctx, r.n, max), rOut, 0);
@@ -1263,7 +1265,47 @@ function drawWheel() {
   const g = ctx.createRadialGradient(0, -rs * 0.35, rs * 0.1, 0, 0, rs);
   g.addColorStop(0, "rgba(255,255,255,.10)"); g.addColorStop(1, "rgba(0,0,0,.18)");
   ctx.beginPath(); ctx.arc(0, 0, rs, 0, Math.PI * 2); ctx.fillStyle = g; ctx.fill();
-  drawRim();
+  drawRim(); drawLens();
+}
+// The magnifier: the few tickets passing the pointer, drawn many times wider so the name can be read as it goes by.
+const LENS_FIT = new Map();
+function drawLens() {
+  const cv = $("wheelLens"), px = wheelCanvas(cv); if (!px) return;
+  const ctx = cv.getContext("2d"), R = px / 2;
+  ctx.setTransform(1, 0, 0, 1, R, R); ctx.clearRect(-R, -R, px, px);
+  if (W.deco || !W.total) return;
+  const total = W.total, n = W.runs.length;
+  const a = (((90 - W.theta) % 360) + 360) % 360, u = a / 360 * total, cur = Math.min(total, Math.floor(u) + 1);
+  const x0 = R * 0.27, x1 = R * 0.925, h = R * 0.15, rad = h * 0.55, rs = R * 0.935;
+  const om = Math.max(12, 360 / total) * Math.PI / 180;   // the width each ticket gets inside the lens
+  const box = () => { ctx.beginPath(); if (ctx.roundRect) ctx.roundRect(x0, -h, x1 - x0, h * 2, rad); else ctx.rect(x0, -h, x1 - x0, h * 2); };
+  ctx.save();
+  ctx.shadowColor = "rgba(0,0,0,.55)"; ctx.shadowBlur = R * 0.06; ctx.shadowOffsetY = R * 0.015;
+  box(); ctx.fillStyle = "#081239"; ctx.fill();
+  ctx.restore();
+  ctx.save(); box(); ctx.clip();
+  const font = Math.min(R * 0.1, om * R * 0.5 * 0.85), reach = Math.ceil(Math.atan2(h, x0) / om) + 1;
+  for (let d = -reach; d <= reach; d++) {
+    const j = ((cur - 1 + d) % total + total) % total + 1;   // wraps round the wheel
+    const a0 = (cur - 1 + d - u) * om, a1 = a0 + om, nm = W.names ? W.names[j] : null;
+    const [fill, ink] = nm == null ? ["#0e1b52", "#a9b4da"] : wheelColor(j - 1, n);
+    ctx.beginPath(); ctx.moveTo(0, 0); ctx.arc(0, 0, rs, a0, a1); ctx.closePath();
+    ctx.fillStyle = W.win && j !== W.win ? "#2a3150" : fill; ctx.fill();
+    ctx.strokeStyle = "rgba(8,18,57,.6)"; ctx.lineWidth = Math.max(1, R * 0.004); ctx.stroke();
+    ctx.save(); ctx.rotate((a0 + a1) / 2);
+    ctx.font = `700 ${font}px ${wheelFont()}`; ctx.fillStyle = W.win && j !== W.win ? "#6b7396" : ink; ctx.textAlign = "right"; ctx.textBaseline = "middle";
+    const key = font.toFixed(1) + "|" + j + "|" + nm;
+    let txt = LENS_FIT.get(key); if (txt == null) { txt = fitText(ctx, nm == null ? "#" + j : nm, x1 - x0 - R * 0.06); if (LENS_FIT.size > 4000) LENS_FIT.clear(); LENS_FIT.set(key, txt); }
+    ctx.fillText(txt, x1 - R * 0.035, 0);
+    ctx.restore();
+  }
+  // a glassy sheen and a gold frame
+  const g = ctx.createLinearGradient(0, -h, 0, h);
+  g.addColorStop(0, "rgba(255,255,255,.28)"); g.addColorStop(0.45, "rgba(255,255,255,.04)"); g.addColorStop(1, "rgba(0,0,0,.18)");
+  ctx.fillStyle = g; ctx.fillRect(x0, -h, x1 - x0, h * 2);
+  ctx.restore();
+  box(); ctx.strokeStyle = "#f2d58a"; ctx.lineWidth = R * 0.018; ctx.stroke();
+  box(); ctx.strokeStyle = "rgba(8,18,57,.7)"; ctx.lineWidth = R * 0.005; ctx.stroke();
 }
 // the gold rim with its ring of bulbs; the bulbs chase while the wheel spins and all light up for the winner
 function drawRim() {
@@ -1286,14 +1328,15 @@ function drawRim() {
 function setWheelAngle(deg) {
   W.theta = deg;
   const cv = $("wheelCv"); if (cv) cv.style.transform = `rotate(${deg}deg)`;
+  drawLens();
 }
-// the ticket sitting under the pointer at the top when the wheel is turned by deg
+// the ticket sitting under the pointer (at the right, 3 o'clock) when the wheel is turned by deg
 function ticketAt(deg, total) {
-  const a = ((-deg % 360) + 360) % 360;
+  const a = (((90 - deg) % 360) + 360) % 360;
   return Math.min(total, Math.floor(a / 360 * total) + 1);
 }
 function idHash(s) { let h = 2166136261; for (const c of String(s)) { h ^= c.charCodeAt(0); h = Math.imul(h, 16777619); } return h >>> 0; }
-// Where the winning ticket sits on the wheel (degrees clockwise from the top), a little way into its slice.
+// Where the winning ticket sits on the wheel (degrees clockwise from ticket 1's edge), a little way into its slice.
 function winAngle(rec) {
   const total = Math.max(1, rec.poolTickets || 1), off = 0.2 + 0.6 * (idHash(rec.id) % 1000) / 1000;
   return (rec.ticket - 1 + off) / total * 360;
@@ -1302,7 +1345,7 @@ function winAngle(rec) {
 function spinPlan(rec, revealAt, rollMs) {
   const D = Math.max(3, rollMs / 1000), A = Math.min(0.9, D * 0.1), T = Math.min(7, Math.max(3.5, D * 0.42));
   const unit = D - A / 2 - 2 * T / 3, aT = winAngle(rec);
-  const dist = 360 * Math.ceil((600 * unit + aT) / 360) - aT;
+  const dist = 360 * Math.ceil((600 * unit + aT - 90) / 360) + 90 - aT;
   return { start: revealAt - rollMs, D, A, T, v0: dist / unit, dist };
 }
 function spinAngle(p, now) {
@@ -1366,7 +1409,7 @@ function showWinner(rec, fresh = true) {
   const N = NIGHTS[rec.night - 1];
   $("stName").textContent = rec.name; $("stName").className = "st-name won" + (fresh ? " landing" : "");
   setHeat(0);
-  setWheelAngle(-winAngle(rec)); W.win = W.runIdx ? Math.min(W.total, rec.ticket) : 0; W.lit = true; drawWheel();
+  W.win = W.runIdx ? Math.min(W.total, rec.ticket) : 0; W.lit = true; setWheelAngle(90 - winAngle(rec)); drawWheel();
   if (fresh) { sfxIgnite(); setTimeout(sfxFanfare, 150); requestAnimationFrame(() => { candleSparks(N.n); confetti(); }); $("stage").classList.remove("flash"); void $("stage").offsetWidth; $("stage").classList.add("flash"); }
   $("stCount").textContent = "";
   $("stSub").textContent = `Ticket #${fmt(rec.ticket)} of ${fmt(rec.poolTickets)} · held ${fmt(rec.held)} ${rec.held === 1 ? "ticket" : "tickets"}`;

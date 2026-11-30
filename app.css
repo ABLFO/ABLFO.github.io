@@ -439,8 +439,8 @@ details summary { cursor: pointer; font-weight: 600; font-size: 14px; }
 .stage.result .st-facts { gap: 6px; }
 .stage.result .st-sub { font-size: clamp(16px, 1.6vw, 22px); }
 .stage.result .st-seller { font-size: clamp(15px, 1.4vw, 20px); }
-.stage.settling .st-info, .stage.settling .st-side, .stage.settling .st-facts { animation: settle-in .6s ease both; }
-@keyframes settle-in { from { opacity: 0; transform: scale(.96); } }
+.stage.settling .st-info, .stage.settling .st-side, .stage.settling .st-facts { animation: settle-in .45s ease both; }
+@keyframes settle-in { from { opacity: .3; transform: scale(.97); } }
 @media (orientation: portrait) and (max-width: 900px) {
   .stage.result .stage-mid { grid-template-columns: minmax(0, 1fr); grid-template-areas: "img" "night" "prize" "menorah" "sub" "seller" "meta"; gap: 6px; }
   .stage.result .st-imgwrap { width: min(70vw, 38vh); margin-top: 1.8em; }

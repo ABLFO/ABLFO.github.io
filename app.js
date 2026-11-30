@@ -47,9 +47,9 @@ const PACKAGES = [
 const PKG = Object.fromEntries(PACKAGES.map(p => [p.id, p]));
 const REVEAL_MS = 15000;
 const LEAD_MS = 2000;   // "Get ready" before the first ticket, so every watcher sees the list from the start
-const SLOW_MS = 8000;   // the long slowdown at the end, so the last names can be read
+const SLOW_MS = 10000;   // the long slowdown at the end, so the last names can be read
 // about 40 ms a ticket, between 12 and 36 seconds, plus the slowdown
-const rollTime = tickets => Math.min(36000, Math.max(12000, tickets * 40)) + SLOW_MS;
+const rollTime = tickets => Math.min(40000, Math.max(14000, tickets * 44)) + SLOW_MS;
 const HOLD_MS = 20000; // how long viewers see the winner on the draw screen before returning to the dashboard // time between pressing Draw and the name appearing, so watchers' screens catch up
 
 /* ---------- Small helpers ---------- */
@@ -1378,9 +1378,9 @@ function winAngle(rec) {
 // The spin: speed up, run at full speed, then a long, gentle slowdown so the last names can be read,
 // stopping exactly on the winning ticket at the reveal time.
 function spinPlan(rec, revealAt, rollMs) {
-  const D = Math.max(3, rollMs / 1000), A = Math.min(1.2, D * 0.08), T = Math.min(16, Math.max(4, D * 0.56));
+  const D = Math.max(3, rollMs / 1000), A = Math.min(1.2, D * 0.08), T = Math.min(19, Math.max(4, D * 0.6));
   const unit = D - A / 2 - 4 * T / 5, aT = winAngle(rec);
-  const dist = 360 * Math.ceil((320 * unit + aT - 90) / 360) + 90 - aT;
+  const dist = 360 * Math.ceil((220 * unit + aT - 90) / 360) + 90 - aT;
   return { start: revealAt - rollMs, D, A, T, v0: dist / unit, dist };
 }
 function spinAngle(p, now) {

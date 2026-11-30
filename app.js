@@ -47,9 +47,9 @@ const PACKAGES = [
 const PKG = Object.fromEntries(PACKAGES.map(p => [p.id, p]));
 const REVEAL_MS = 15000;
 const LEAD_MS = 2000;   // "Get ready" before the first ticket, so every watcher sees the list from the start
-const SLOW_MS = 10000;   // the long slowdown at the end, so the last names can be read
+const SLOW_MS = 12000;   // the long slowdown at the end, so the last names can be read
 // about 40 ms a ticket, between 12 and 36 seconds, plus the slowdown
-const rollTime = tickets => Math.min(40000, Math.max(14000, tickets * 44)) + SLOW_MS;
+const rollTime = tickets => Math.min(45000, Math.max(16000, tickets * 50)) + SLOW_MS;
 const HOLD_MS = 20000; // how long viewers see the winner on the draw screen before returning to the dashboard // time between pressing Draw and the name appearing, so watchers' screens catch up
 
 /* ---------- Small helpers ---------- */
@@ -1257,7 +1257,10 @@ function drawWheel() {
   const ctx = cv.getContext("2d"), R = px / 2, rs = R * 0.935;
   ctx.setTransform(1, 0, 0, 1, R, R); ctx.clearRect(-R, -R, px, px);
   const step = Math.PI * 2 / W.total, n = W.runs.length, k = px / 600, dpr = px / Math.max(1, $("wheel").clientWidth);
-  const color = i => wheelColor(i, n);
+  // with hundreds of tickets each slice is only a few pixels wide; colouring them one by one makes the wheel shimmer
+  // into streaks as it turns, so neighbouring slices share a colour in bands wide enough to see
+  const band = Math.max(1, Math.ceil(14 / (step * rs))), nb = Math.ceil(n / band);
+  const color = i => wheelColor(Math.floor(i / band), nb);
   const slice = (r, fill) => {
     const a0 = (r.from - 1) * step - Math.PI / 2, a1 = r.to * step - Math.PI / 2;
     ctx.beginPath(); ctx.moveTo(0, 0); ctx.arc(0, 0, rs, a0, a1); ctx.closePath();
@@ -1279,7 +1282,7 @@ function drawWheel() {
   W.runs.forEach((r, i) => {
     const [fill, ink] = r.n == null ? ["#0e1b52", ""] : color(i);
     const mid = slice(r, fill);
-    if (n <= 400 || (r.to - r.from + 1) * step * rs > 2.5) {   // a hairline between slices that are wide enough to see one
+    if (i % band === 0) {   // a hairline between colour bands
       ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(Math.cos(mid - (r.to - r.from + 1) * step / 2) * rs, Math.sin(mid - (r.to - r.from + 1) * step / 2) * rs);
       ctx.strokeStyle = "rgba(8,18,57,.45)"; ctx.lineWidth = Math.max(1, k); ctx.stroke();
     }
@@ -1293,6 +1296,9 @@ function drawWheel() {
     ctx.save(); ctx.shadowColor = "rgba(255,240,190,.9)"; ctx.shadowBlur = 18 * k; ctx.strokeStyle = "#fff6d0"; ctx.lineWidth = 3 * k; ctx.lineJoin = "round"; ctx.stroke(); ctx.restore();
     label(r, mid, "#081239");
   }
+  // the slices all meet in the middle, too thin to draw there: a plain ring under the hub instead
+  ctx.beginPath(); ctx.arc(0, 0, R * 0.3, 0, Math.PI * 2); ctx.fillStyle = "#0b1850"; ctx.fill();
+  ctx.strokeStyle = "rgba(233,196,106,.55)"; ctx.lineWidth = Math.max(1, 2 * k); ctx.stroke();
   // a soft sheen over the slices
   const g = ctx.createRadialGradient(0, -rs * 0.35, rs * 0.1, 0, 0, rs);
   g.addColorStop(0, "rgba(255,255,255,.10)"); g.addColorStop(1, "rgba(0,0,0,.18)");
@@ -1378,9 +1384,9 @@ function winAngle(rec) {
 // The spin: speed up, run at full speed, then a long, gentle slowdown so the last names can be read,
 // stopping exactly on the winning ticket at the reveal time.
 function spinPlan(rec, revealAt, rollMs) {
-  const D = Math.max(3, rollMs / 1000), A = Math.min(1.2, D * 0.08), T = Math.min(19, Math.max(4, D * 0.6));
+  const D = Math.max(3, rollMs / 1000), A = Math.min(1.2, D * 0.08), T = Math.min(24, Math.max(4, D * 0.66));
   const unit = D - A / 2 - 4 * T / 5, aT = winAngle(rec);
-  const dist = 360 * Math.ceil((220 * unit + aT - 90) / 360) + 90 - aT;
+  const dist = 360 * Math.ceil((140 * unit + aT - 90) / 360) + 90 - aT;
   return { start: revealAt - rollMs, D, A, T, v0: dist / unit, dist };
 }
 function spinAngle(p, now) {

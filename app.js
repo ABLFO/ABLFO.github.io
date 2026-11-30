@@ -1399,7 +1399,7 @@ function winAngle(rec) {
 // stopping exactly on the winning ticket at the reveal time.
 function spinPlan(rec, revealAt, rollMs) {
   const D = Math.max(3, rollMs / 1000), A = Math.min(1.2, D * 0.08), T = Math.min(24, Math.max(4, D * 0.66));
-  const unit = D - A / 2 - 4 * T / 5, aT = winAngle(rec);
+  const unit = D - A / 2 - 2 * T / 3, aT = winAngle(rec);
   const dist = 360 * Math.ceil((140 * unit + aT - 90) / 360) + 90 - aT;
   return { start: revealAt - rollMs, D, A, T, v0: dist / unit, dist };
 }
@@ -1411,7 +1411,7 @@ function spinAngle(p, now) {
   const cruiseEnd = p.D - p.T;
   if (t < cruiseEnd) return p.v0 * (t - p.A / 2);
   const s = (t - cruiseEnd) / p.T;
-  return p.v0 * (cruiseEnd - p.A / 2) + p.v0 * p.T * (1 - Math.pow(1 - s, 5)) / 5;
+  return p.v0 * (cruiseEnd - p.A / 2) + p.v0 * p.T * (1 - Math.pow(1 - s, 3)) / 3;   // eases to a stop without a long crawl at the end
 }
 function stopSpin() { cancelAnimationFrame(stage.raf); clearTimeout(stage.timer); clearTimeout(stage.resultTimer); }
 // The wheel spins until the reveal; the name under it is always the ticket the pointer is passing.
@@ -1473,7 +1473,7 @@ function showWinner(rec, fresh = true) {
   drawMenorah(N.n, N.n);
 }
 // The winner's name lifts off the plaque and settles on the prize picture; the wheel clears and the prize and menorah center.
-const RESULT_AFTER_MS = 3500;
+const RESULT_AFTER_MS = 2500;
 function toResult(rec, animate = true) {
   const tag = $("stWinTag"), from = $("stName").getBoundingClientRect();
   $("stWinName").textContent = rec.name;

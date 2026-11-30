@@ -349,7 +349,7 @@ function markRehearsal() {
 function showDashboard() {
   if (document.documentElement.dataset.view !== "watch") return;
   shownKey = shownKey || "none";
-  clearTimeout(stage.timer); stage.rolling = false; holdBack = null;
+  stopSpin(); stage.rolling = false; holdBack = null;
   $("stage").hidden = true; document.body.style.overflow = "";
   delete document.documentElement.dataset.stage;
   renderWatch(); window.scrollTo(0, 0);
@@ -517,14 +517,24 @@ const STAGE_HTML = `
     </div>
   </div>
   <div class="stage-mid">
-    <img class="st-prize-img" id="stImg" alt="">
-    <div class="st-text">
-      <svg class="menorah" id="menorah" viewBox="0 0 520 220" aria-hidden="true"></svg>
+    <div class="st-info">
+      <img class="st-prize-img" id="stImg" alt="">
       <div class="st-night" id="stNight"></div>
       <div class="st-prize" id="stPrize"></div>
       <div class="st-detail" id="stDetail"></div>
+    </div>
+    <div class="st-center">
+      <div class="wheel" id="wheel" aria-hidden="true">
+        <canvas class="wheel-slices" id="wheelCv"></canvas>
+        <canvas class="wheel-rim" id="wheelRim"></canvas>
+        <div class="wheel-hub"><span class="hub-lab">Prize</span><span class="hub-no" id="wheelHub"></span></div>
+        <svg class="wheel-pointer" id="wheelPtr" viewBox="0 0 60 72"><path d="M30 70 L6 12 Q4 4 12 4 L48 4 Q56 4 54 12 Z" fill="#e9c46a" stroke="#081239" stroke-width="3" stroke-linejoin="round"/><circle cx="30" cy="17" r="6" fill="#fff6d0"/></svg>
+      </div>
       <div class="st-name" id="stName" aria-live="polite"></div>
       <div class="st-count" id="stCount"></div>
+    </div>
+    <div class="st-side">
+      <svg class="menorah" id="menorah" viewBox="0 0 520 220" aria-hidden="true"></svg>
       <div class="st-sub" id="stSub"></div>
       <div class="st-seller" id="stSeller"></div>
       <div class="st-meta" id="stMeta"></div>
@@ -1133,7 +1143,7 @@ function drawMenorah(lit, glowNight) {
   // candles are added right to left: the rightmost is night 1
   xs.forEach((x, i) => { const order = 8 - i; candle(x, 82, order <= lit, order === glowNight); });
 }
-const stage = { rec: null, rolling: false, operator: false, timer: null };
+const stage = { rec: null, rolling: false, operator: false, timer: null, raf: 0 };
 function stageFrame(night, { operator, subtitle }) {
   const N = NIGHTS[night - 1];
   stage.operator = operator;
@@ -1146,6 +1156,7 @@ function stageFrame(night, { operator, subtitle }) {
   $("stWinners").hidden = true;
   $("buyLink").hidden = true;
   drawMenorah(N.n - 1, 0);
+  stopSpin(); $("wheelHub").textContent = "#" + N.prize; wheelDeco(); setWheelAngle(0); $("wheelPtr").style.transform = "";
   $("stImg").src = `img/prize-${N.prize}.jpg`; $("stImg").alt = `Prize #${N.prize}: ${PRIZES[N.prize].name}`;
   $("stNight").textContent = `Night ${N.n} · Prize #${N.prize}`;
   $("stPrize").textContent = PRIZES[N.prize].name;
@@ -1158,57 +1169,206 @@ function stageFrame(night, { operator, subtitle }) {
 }
 function closeStage() {
   if (stage.rolling || !stage.operator) return;
-  clearTimeout(stage.timer);
+  stopSpin();
   $("stage").hidden = true; document.body.style.overflow = "";
   delete document.documentElement.dataset.stage;
   updateSoundBtn();
   try { if (document.fullscreenElement) document.exitFullscreen().catch(() => {}); } catch {}
   if (stage.operator) refresh();
 }
-// Flash every ticket in the drawing once, in random order (a name shows as many times as it has tickets),
-// then slow down over the last few and land on the winner at the reveal time.
-function shuffledOrder(n) { const o = Array.from({ length: n }, (_, i) => i); for (let i = n - 1; i > 0; i--) { const j = randomBelow(i + 1); [o[i], o[j]] = [o[j], o[i]]; } return o; }
+/* ---------- The wheel ----------
+   Every ticket in the drawing is a slice of the wheel, in ticket order, so each person's slice is as wide as the
+   tickets they hold. The wheel's angle is worked out from the clock alone, so every screen watching shows the same
+   spin, and it comes to rest with the pointer on the ticket the draw already picked. It only shows the result. */
+const WHEEL_COLORS = [["#16297a", "#f5f1e6"], ["#e9c46a", "#081239"], ["#2c50c4", "#f5f1e6"], ["#c9a24a", "#081239"]];
+const W = { total: 0, names: null, runs: [], runIdx: null, known: 0, deco: true, win: 0, lit: false, phase: 0, theta: 0 };
+function wheelFrom(total, list) {
+  total = Math.max(1, total | 0);
+  const names = new Array(total + 1).fill(null); let known = 0;
+  if (list) for (const x of list) if (x.t >= 1 && x.t <= total && names[x.t] == null) { names[x.t] = x.n; known++; }
+  const runs = [], runIdx = new Int32Array(total + 1);
+  for (let t = 1; t <= total; t++) {
+    const r = runs[runs.length - 1];
+    if (r && r.n === names[t]) r.to = t; else runs.push({ from: t, to: t, n: names[t] });
+    runIdx[t] = runs.length - 1;
+  }
+  Object.assign(W, { total, names, runs, runIdx, known, deco: false });
+  drawWheel();
+}
+// before the names arrive: a plain wheel in the campaign colors
+function wheelDeco() {
+  const runs = Array.from({ length: 24 }, (_, i) => ({ from: i + 1, to: i + 1, n: "" }));
+  Object.assign(W, { total: 24, names: null, runs, runIdx: null, known: 0, deco: true, win: 0, lit: false });
+  drawWheel();
+}
+function wheelFont() { return 'Inter, "Helvetica Neue", Arial, sans-serif'; }
+function fitText(ctx, text, max) {
+  if (ctx.measureText(text).width <= max) return text;
+  let lo = 0, hi = text.length;
+  while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (ctx.measureText(text.slice(0, mid) + "…").width <= max) lo = mid; else hi = mid - 1; }
+  return lo ? text.slice(0, lo).trimEnd() + "…" : "";
+}
+function wheelCanvas(cv) {
+  const box = $("wheel"); if (!box || !cv) return 0;
+  const css = box.clientWidth; if (!css) return 0;
+  const px = Math.round(css * Math.min(2, window.devicePixelRatio || 1));
+  if (cv.width !== px) { cv.width = px; cv.height = px; }
+  return px;
+}
+function drawWheel() {
+  const cv = $("wheelCv"), px = wheelCanvas(cv); if (!px) return;
+  wheelCanvas($("wheelRim"));
+  const ctx = cv.getContext("2d"), R = px / 2, rs = R * 0.935;
+  ctx.setTransform(1, 0, 0, 1, R, R); ctx.clearRect(-R, -R, px, px);
+  const step = Math.PI * 2 / W.total, n = W.runs.length, k = px / 600, dpr = px / Math.max(1, $("wheel").clientWidth);
+  const color = i => {
+    let c = i % WHEEL_COLORS.length;
+    if (n > 1 && i === n - 1 && c === 0) c = 2;   // the last slice never matches the first
+    return WHEEL_COLORS[c];
+  };
+  const slice = (r, fill) => {
+    const a0 = (r.from - 1) * step - Math.PI / 2, a1 = r.to * step - Math.PI / 2;
+    ctx.beginPath(); ctx.moveTo(0, 0); ctx.arc(0, 0, rs, a0, a1); ctx.closePath();
+    ctx.fillStyle = fill; ctx.fill();
+    return (a0 + a1) / 2;
+  };
+  const label = (r, mid, ink) => {
+    if (!r.n) return;
+    const span = (r.to - r.from + 1) * step, rOut = rs * 0.91, hub = R * 0.22;
+    const font = Math.min(R * 0.068, span * rOut * 0.8);
+    if (font < 7 * dpr) return;   // too thin to read: the name under the wheel carries it
+    const rin = Math.max(hub, font / (span * 0.9)), max = rOut - rin;
+    if (max < font * 2.2) return;
+    ctx.save(); ctx.rotate(mid);
+    ctx.font = `600 ${font}px ${wheelFont()}`; ctx.fillStyle = ink; ctx.textAlign = "right"; ctx.textBaseline = "middle";
+    ctx.fillText(fitText(ctx, r.n, max), rOut, 0);
+    ctx.restore();
+  };
+  W.runs.forEach((r, i) => {
+    const [fill, ink] = r.n == null ? ["#0e1b52", ""] : color(i);
+    const mid = slice(r, fill);
+    if (n <= 400 || (r.to - r.from + 1) * step * rs > 2.5) {   // a hairline between slices that are wide enough to see one
+      ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(Math.cos(mid - (r.to - r.from + 1) * step / 2) * rs, Math.sin(mid - (r.to - r.from + 1) * step / 2) * rs);
+      ctx.strokeStyle = "rgba(8,18,57,.45)"; ctx.lineWidth = Math.max(1, k); ctx.stroke();
+    }
+    label(r, mid, ink);
+  });
+  if (W.win && W.runIdx) {
+    // the winner's slice stays bright; everything else dims
+    ctx.beginPath(); ctx.arc(0, 0, rs, 0, Math.PI * 2); ctx.fillStyle = "rgba(4,9,30,.62)"; ctx.fill();
+    const r = W.runs[W.runIdx[W.win]];
+    const mid = slice(r, "#ffd76a");
+    ctx.save(); ctx.shadowColor = "rgba(255,240,190,.9)"; ctx.shadowBlur = 18 * k; ctx.strokeStyle = "#fff6d0"; ctx.lineWidth = 3 * k; ctx.lineJoin = "round"; ctx.stroke(); ctx.restore();
+    label(r, mid, "#081239");
+  }
+  // a soft sheen over the slices
+  const g = ctx.createRadialGradient(0, -rs * 0.35, rs * 0.1, 0, 0, rs);
+  g.addColorStop(0, "rgba(255,255,255,.10)"); g.addColorStop(1, "rgba(0,0,0,.18)");
+  ctx.beginPath(); ctx.arc(0, 0, rs, 0, Math.PI * 2); ctx.fillStyle = g; ctx.fill();
+  drawRim();
+}
+// the gold rim with its ring of bulbs; the bulbs chase while the wheel spins and all light up for the winner
+function drawRim() {
+  const cv = $("wheelRim"); if (!cv || !cv.width) return;
+  const px = cv.width, R = px / 2, ctx = cv.getContext("2d");
+  ctx.setTransform(1, 0, 0, 1, R, R); ctx.clearRect(-R, -R, px, px);
+  const ro = R * 0.995, ri = R * 0.93;
+  const lg = ctx.createLinearGradient(-R, -R, R, R);
+  lg.addColorStop(0, "#fbe7a6"); lg.addColorStop(0.45, "#c9a24a"); lg.addColorStop(0.7, "#f2d58a"); lg.addColorStop(1, "#a8832f");
+  ctx.beginPath(); ctx.arc(0, 0, ro, 0, Math.PI * 2); ctx.arc(0, 0, ri, 0, Math.PI * 2, true); ctx.fillStyle = lg; ctx.fill("evenodd");
+  ctx.beginPath(); ctx.arc(0, 0, ri, 0, Math.PI * 2); ctx.strokeStyle = "rgba(8,18,57,.7)"; ctx.lineWidth = Math.max(1.5, R * 0.008); ctx.stroke();
+  const N = 24, rb = (ro + ri) / 2, br = R * 0.017;
+  for (let i = 0; i < N; i++) {
+    const a = i / N * Math.PI * 2, x = Math.cos(a) * rb, y = Math.sin(a) * rb, on = W.lit || (i + W.phase) % 2 === 0;
+    ctx.beginPath(); ctx.arc(x, y, br, 0, Math.PI * 2);
+    if (on) { ctx.save(); ctx.shadowColor = "rgba(255,236,170,.95)"; ctx.shadowBlur = br * 2.4; ctx.fillStyle = "#fff6d0"; ctx.fill(); ctx.restore(); }
+    else { ctx.fillStyle = "#7d6125"; ctx.fill(); }
+  }
+}
+function setWheelAngle(deg) {
+  W.theta = deg;
+  const cv = $("wheelCv"); if (cv) cv.style.transform = `rotate(${deg}deg)`;
+}
+// the ticket sitting under the pointer at the top when the wheel is turned by deg
+function ticketAt(deg, total) {
+  const a = ((-deg % 360) + 360) % 360;
+  return Math.min(total, Math.floor(a / 360 * total) + 1);
+}
+function idHash(s) { let h = 2166136261; for (const c of String(s)) { h ^= c.charCodeAt(0); h = Math.imul(h, 16777619); } return h >>> 0; }
+// Where the winning ticket sits on the wheel (degrees clockwise from the top), a little way into its slice.
+function winAngle(rec) {
+  const total = Math.max(1, rec.poolTickets || 1), off = 0.2 + 0.6 * (idHash(rec.id) % 1000) / 1000;
+  return (rec.ticket - 1 + off) / total * 360;
+}
+// The spin: speed up, run at full speed, then a long ease to a stop exactly on the winning ticket at the reveal time.
+function spinPlan(rec, revealAt, rollMs) {
+  const D = Math.max(3, rollMs / 1000), A = Math.min(0.9, D * 0.1), T = Math.min(7, Math.max(3.5, D * 0.42));
+  const unit = D - A / 2 - 2 * T / 3, aT = winAngle(rec);
+  const dist = 360 * Math.ceil((600 * unit + aT) / 360) - aT;
+  return { start: revealAt - rollMs, D, A, T, v0: dist / unit, dist };
+}
+function spinAngle(p, now) {
+  const t = (now - p.start) / 1000;
+  if (t <= 0) return 0;
+  if (t >= p.D) return p.dist;
+  if (t < p.A) return p.v0 * t * t / (2 * p.A);
+  const cruiseEnd = p.D - p.T;
+  if (t < cruiseEnd) return p.v0 * (t - p.A / 2);
+  const s = (t - cruiseEnd) / p.T;
+  return p.v0 * (cruiseEnd - p.A / 2) + p.v0 * p.T * (1 - Math.pow(1 - s, 3)) / 3;
+}
+function stopSpin() { cancelAnimationFrame(stage.raf); clearTimeout(stage.timer); }
+// The wheel spins until the reveal; the name under it is always the ticket the pointer is passing.
 function rollTo(rec, revealAt, tickets, rollMs) {
   return new Promise(resolve => {
     stage.rolling = true;
-    const nm = $("stName"), cnt = $("stCount");
+    const nm = $("stName"), cnt = $("stCount"), ptr = $("wheelPtr");
     nm.className = "st-name rolling";
-    const getList = () => { const l = typeof tickets === "function" ? tickets() : tickets; return l && l.length ? l : null; };
     const total = Math.max(1, rec.poolTickets || 1);
-    const fastEnd = revealAt - SLOW_MS, fastStart = revealAt - (rollMs || REVEAL_MS);
-    let order = null, orderFor = 0, shown = -1, slowNext = 0, nextHit = 0;
-    const show = x => { nm.textContent = x.n; cnt.textContent = "Ticket #" + fmt(x.t); };
-    const tick = () => {
-      const now = Date.now();
-      if (now >= revealAt) { stage.rolling = false; return resolve(); }
-      const list = getList();
-      if (now < fastStart) {
-        nm.textContent = "Get ready"; cnt.textContent = `${fmt(total)} tickets in this drawing`;
-      } else if (now < fastEnd) {
-        const prog = (now - fastStart) / (fastEnd - fastStart);
-        setHeat(0.15 + 0.6 * prog);
-        if (now >= nextHit) { sfxHit(0.05 + 0.13 * prog); nextHit = now + 1000 / (13 + 11 * prog); }
-        if (list) {
-          if (!order || orderFor !== list.length) { order = shuffledOrder(list.length); orderFor = list.length; }
-          const i = Math.min(order.length - 1, Math.floor((now - fastStart) / ((fastEnd - fastStart) / order.length)));
-          if (i !== shown) { shown = i; show(list[order[i]]); }
-        } else { nm.textContent = "#" + fmt(randomBelow(total) + 1); cnt.textContent = "Drawing…"; }
-      } else if (now >= slowNext) {
-        if (list) show(list[randomBelow(list.length)]); else nm.textContent = "#" + fmt(randomBelow(total) + 1);
-        sfxTick();
-        const p = (now - fastEnd) / SLOW_MS;
-        setHeat(0.75 + 0.25 * p);
-        slowNext = now + 90 + 520 * p * p;
-      }
-      stage.timer = setTimeout(tick, now < fastEnd ? 8 : 20);
+    const p = spinPlan(rec, revealAt, rollMs || REVEAL_MS), slowAt = p.start + (p.D - p.T) * 1000;
+    const getList = () => typeof tickets === "function" ? tickets() : tickets;
+    let shown = -1, nextHit = 0, lastRun = -1, lastTick = 0, nextList = 0, kick = 0, last = Date.now(), bulbAt = 0, done = false;
+    const finish = () => {
+      if (done) return; done = true; stopSpin();
+      setWheelAngle(p.dist); if (ptr) ptr.style.transform = "";
+      stage.rolling = false; resolve();
     };
-    tick();
+    const frame = () => {
+      const now = Date.now();
+      if (now >= revealAt) return finish();
+      // on the live page the ticket list can still be arriving: fill in the wheel as it comes
+      if (W.known < total && now >= nextList) { nextList = now + 500; const l = getList(); if (l && l.length !== W.known) wheelFrom(total, l); }
+      const th = spinAngle(p, now); setWheelAngle(th);
+      if (now < p.start) {
+        nm.textContent = "Get ready"; cnt.textContent = `${fmt(total)} tickets in this drawing`;
+      } else {
+        const t = ticketAt(th, total);
+        if (t !== shown) { shown = t; const n = W.names && W.names[t]; nm.textContent = n || "#" + fmt(t); cnt.textContent = n ? "Ticket #" + fmt(t) : "Drawing…"; }
+        if (now < slowAt) {
+          const prog = (now - p.start) / Math.max(1, slowAt - p.start);
+          setHeat(0.15 + 0.6 * prog);
+          if (now >= nextHit) { sfxHit(0.05 + 0.13 * prog); nextHit = now + 1000 / (13 + 11 * prog); }
+        } else {
+          const s = (now - slowAt) / (p.T * 1000);
+          setHeat(0.75 + 0.25 * s);
+          const ri = W.runIdx ? W.runIdx[t] : t;
+          if (ri !== lastRun) { if (lastRun >= 0 && now - lastTick > 45) { sfxTick(); lastTick = now; kick = 1; } lastRun = ri; }
+        }
+        if (now >= bulbAt) { W.phase ^= 1; drawRim(); bulbAt = now + (now < slowAt ? 120 : 120 + 380 * (now - slowAt) / (p.T * 1000)); }
+      }
+      kick *= Math.exp(-(now - last) / 90); last = now;
+      if (ptr) ptr.style.transform = kick > 0.02 ? `rotate(${-18 * kick}deg)` : "";
+      stage.raf = requestAnimationFrame(frame);
+    };
+    stage.timer = setTimeout(finish, Math.max(0, revealAt - Date.now()));
+    frame();
   });
 }
 function showWinner(rec, fresh = true) {
   const N = NIGHTS[rec.night - 1];
   $("stName").textContent = rec.name; $("stName").className = "st-name won" + (fresh ? " landing" : "");
   setHeat(0);
+  setWheelAngle(-winAngle(rec)); W.win = W.runIdx ? Math.min(W.total, rec.ticket) : 0; W.lit = true; drawWheel();
   if (fresh) { sfxIgnite(); setTimeout(sfxFanfare, 150); requestAnimationFrame(() => { candleSparks(N.n); confetti(); }); $("stage").classList.remove("flash"); void $("stage").offsetWidth; $("stage").classList.add("flash"); }
   $("stCount").textContent = "";
   $("stSub").textContent = `Ticket #${fmt(rec.ticket)} of ${fmt(rec.poolTickets)} · held ${fmt(rec.held)} ${rec.held === 1 ? "ticket" : "tickets"}`;
@@ -1220,6 +1380,7 @@ async function playReveal(rec, revealAt, operator, tickets, rollMs) {
   const list = typeof tickets === "function" ? tickets() : tickets;
   stage.names = list ? [...new Set(list.map(x => x.n))] : [];
   stageFrame(rec.night, { operator, subtitle: `${fmt(rec.poolTickets)} tickets · ${fmt(rec.poolEntrants)} people` });
+  wheelFrom(rec.poolTickets, list);
   $("stMeta").replaceChildren("List fingerprint ", el("span", { class: "fp", text: rec.fp }));
   if (Date.now() < revealAt) await rollTo(rec, revealAt, tickets, rollMs);
   showWinner(rec, Date.now() - revealAt < 4000);
@@ -1550,6 +1711,7 @@ async function namesForNight(night) {
 function openStageReady() {
   const N = NIGHTS[S.selected - 1];
   stageFrame(N.n, { operator: true, subtitle: `${fmt(S.pool.total)} tickets · ${fmt(S.pool.entries.length)} people` });
+  wheelFrom(S.pool.total, ticketsFromPool(S.pool, e => (e.private || S.flags.short) ? shortName(e.name) : e.name));
   $("stPractice").checked = S.source === "sample"; $("stPractice").disabled = S.source === "sample";
   $("stShort").checked = S.flags.short;
   $("stShow").checked = S.flags.showPractice;
@@ -1653,6 +1815,8 @@ async function authed() {
 function mount(html) {
   const app = $("app"); app.innerHTML = html + STAGE_HTML;
   $("soundBtn").addEventListener("click", toggleSound);
+  if (window.ResizeObserver) new ResizeObserver(() => drawWheel()).observe($("wheel"));
+  document.fonts?.ready.then(() => drawWheel());
   // on the organizer's draw screen the sound switch sits in the top bar, clear of the Draw and Done buttons
   if (document.documentElement.dataset.view === "desk") document.querySelector(".stage-top .row").prepend($("soundBtn"));
   setTimeout(updateSoundBtn);
@@ -1661,7 +1825,7 @@ function setView(v) { document.documentElement.dataset.view = v; }
 let shownKey = null;
 // The watch page follows the live state as it arrives: dashboard, draw screen, then back.
 function applyWatch() {
-  if (document.documentElement.dataset.view !== "watch") return;
+  if (document.documentElement.dataset.view !== "watch" || MEM.preview) return;
   const L = STATE.live, now = Date.now();
   const rec = L && L.phase === "drawn" ? ((STATE.results || []).find(r => r.id === L.id && r.status !== "void") || (L.practice ? L.rec : null)) : null;
   const key = L ? `${L.phase}:${L.id || L.night}:${L.at}` : "none";
@@ -1681,7 +1845,7 @@ function applyWatch() {
   }
   if (L && L.phase === "ready" && now - L.at < 6 * 60 * 60e3 && (L.practice || !winnerOf(L.night))) {
     if (shownKey === key) return;
-    shownKey = key; clearTimeout(stage.timer);
+    shownKey = key; stopSpin();
     stageFrame(L.night, { operator: false, subtitle: L.practice ? "Rehearsal: no prize is being drawn." : "The drawing is about to begin." });
     if (L.practice) markRehearsal();
     $("stName").textContent = "Going live"; $("stName").className = "st-name waiting";
@@ -1690,7 +1854,7 @@ function applyWatch() {
   }
   if (stage.rolling) return;
   shownKey = key;
-  if (!$("stage").hidden) { clearTimeout(stage.timer); holdBack = null; showDashboard(); } else renderWatch();
+  if (!$("stage").hidden) { stopSpin(); holdBack = null; showDashboard(); } else renderWatch();
 }
 async function bootWatch() {
   document.title = "TGA Chanukah Raffle";
@@ -1777,12 +1941,41 @@ function publishError(code) {
   if (code === "too_large") return "That update was too big to send. Tell Claude.";
   return "Couldn't reach the live view. Check the internet connection and try again.";
 }
+// #preview: a practice spin with made-up names, on this screen only. Nothing is sent, saved or drawn for real.
+async function bootPreview() {
+  document.title = "TGA Chanukah Raffle · Preview";
+  setView("watch"); MEM.preview = true;
+  mount(WATCH_HTML);
+  const firsts = ["Leah", "Rivka", "Chaya", "Miriam", "Esther", "Sarah", "Devorah", "Rachel", "Malka", "Shira", "Yael", "Tova", "Dina", "Batsheva", "Naomi", "Yosef", "Dovid", "Moshe", "Eli", "Avi", "Shmuel", "Binyamin", "Ari", "Yehuda"];
+  const lasts = ["Adler", "Baum", "Feld", "Gross", "Hirsch", "Kessler", "Klein", "Lerner", "Mandel", "Roth", "Schreiber", "Stern", "Weiss", "Wolf", "Zeller", "Brenner", "Falk", "Gelb"];
+  const label = () => {
+    const n = $("stNight"); if (!/^Preview/.test(n.textContent)) n.textContent = "Preview · " + n.textContent;
+    $("stMeta").textContent = "Made-up names. This is a preview, not a real drawing.";
+  };
+  const play = () => {
+    const list = []; let t = 1, people = 0;
+    for (let i = 0; i < 120; i++) {
+      const n = `${firsts[randomBelow(firsts.length)]} ${lasts[randomBelow(lasts.length)]}`, c = [1, 1, 2, 2, 3, 5, 10][randomBelow(7)];
+      for (let k = 0; k < c; k++) list.push({ n, t: t++ });
+      people++;
+    }
+    const night = 1 + randomBelow(8), N = NIGHTS[night - 1], total = t - 1, ticket = randomBelow(total) + 1, who = list[ticket - 1].n;
+    const rec = { id: "preview-" + Date.now().toString(36), night, prize: N.prize, name: who, ticket, held: list.filter(x => x.n === who).length, seller: "", pkg: "",
+      poolTickets: total, poolEntrants: people, fp: "preview", practice: true, status: "drawn" };
+    const rollMs = 14000;
+    const show = playReveal(rec, Date.now() + LEAD_MS + rollMs, false, list, rollMs);
+    label();
+    show.then(() => { if (!MEM.preview) return; label(); $("stControls").replaceChildren(el("button", { class: "btn gold", type: "button", onclick: play, text: "Spin again" })); });
+  };
+  play();
+}
 async function boot() {
   // stop anything the previous view still had running
-  clearTimeout(stage.timer); stage.rolling = false; holdBack = null;
+  stopSpin(); stage.rolling = false; holdBack = null; MEM.preview = false;
   delete document.documentElement.dataset.stage; document.body.style.overflow = "";
   $("app")?.replaceChildren();
-  if (wantsDesk()) { (await authed()) ? await bootDesk() : await bootGate(); }
+  if (location.hash === "#preview") await bootPreview();
+  else if (wantsDesk()) { (await authed()) ? await bootDesk() : await bootGate(); }
   else await bootWatch();
 }
 window.addEventListener("hashchange", () => { if (location.hash === "#run") { MEM.mode = "run"; session.set("mode", "run"); } boot(); });

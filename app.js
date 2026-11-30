@@ -1435,6 +1435,8 @@ function rollTo(rec, revealAt, tickets, rollMs) {
       // on the live page the ticket list can still be arriving: fill in the wheel as it comes
       if (W.known < total && now >= nextList) { nextList = now + 500; const l = getList(); if (l && l.length !== W.known) wheelFrom(total, l, rec.night); }
       const th = spinAngle(p, now); setWheelAngle(th);
+      // the winner's name is on the plaque and the wheel only has a sliver left to creep: stop here, so the flame follows at once
+      if (now >= slowAt && p.dist - th < Math.min(180 / total, 1.5)) return finish();
       if (now < p.start) {
         nm.textContent = "Get ready"; cnt.textContent = `${fmt(total)} tickets in this drawing`;
       } else {
@@ -1502,7 +1504,7 @@ async function playReveal(rec, revealAt, operator, tickets, rollMs) {
   const fresh = Date.now() - revealAt < 4000;
   showWinner(rec, fresh);
   if (operator) operatorControls("done");
-  const wait = revealAt + RESULT_AFTER_MS - Date.now();
+  const wait = Math.min(revealAt, Date.now()) + RESULT_AFTER_MS - Date.now();
   if (wait > 0) stage.resultTimer = setTimeout(() => toResult(rec, true), wait); else toResult(rec, false);
 }
 

@@ -1259,8 +1259,12 @@ function drawWheel() {
   const step = Math.PI * 2 / W.total, n = W.runs.length, k = px / 600, dpr = px / Math.max(1, $("wheel").clientWidth);
   // with hundreds of tickets each slice is only a few pixels wide; colouring them one by one makes the wheel shimmer
   // into streaks as it turns, so neighbouring slices share a colour in bands wide enough to see
-  const band = Math.max(1, Math.ceil(14 / (step * rs))), nb = Math.ceil(n / band);
-  const color = i => wheelColor(Math.floor(i / band), nb);
+  const band = Math.max(1, Math.ceil(14 / (step * rs)));
+  // banded: equal colour wedges, a whole number of colour rounds, so the pattern has no odd seam where it wraps
+  // (one odd seam is what reads as a single line sweeping round, like a clock hand, when the wheel turns)
+  const nb = band > 1 ? WHEEL_COLORS.length * Math.max(2, Math.round(Math.PI * 2 * rs / 14 / WHEEL_COLORS.length)) : n;
+  const bandAt = i => Math.floor(((W.runs[i].from - 0.5) / W.total) * nb) % nb;
+  const color = i => band > 1 ? WHEEL_COLORS[bandAt(i) % WHEEL_COLORS.length] : wheelColor(i, n);
   const slice = (r, fill) => {
     const a0 = (r.from - 1) * step - Math.PI / 2, a1 = r.to * step - Math.PI / 2;
     ctx.beginPath(); ctx.moveTo(0, 0); ctx.arc(0, 0, rs, a0, a1); ctx.closePath();
@@ -1279,11 +1283,21 @@ function drawWheel() {
     ctx.fillText(fitText(ctx, r.n, max), rOut, 0);
     ctx.restore();
   };
-  W.runs.forEach((r, i) => {
+  if (band > 1) {
+    // each band drawn as one wedge, so no seams show between the thin slices inside it
+    const bs = Math.PI * 2 / nb;
+    for (let b = 0; b < nb; b++) {
+      const a0 = b * bs - Math.PI / 2;
+      ctx.beginPath(); ctx.moveTo(0, 0); ctx.arc(0, 0, rs, a0, a0 + bs + 0.002); ctx.closePath();
+      ctx.fillStyle = WHEEL_COLORS[b % WHEEL_COLORS.length][0]; ctx.fill();
+    }
+    W.runs.forEach((r, i) => { if (r.n == null) slice(r, "#0e1b52"); else label(r, ((r.from - 1 + r.to) / 2) * step - Math.PI / 2, color(i)[1]); });
+  } else W.runs.forEach((r, i) => {
     const [fill, ink] = r.n == null ? ["#0e1b52", ""] : color(i);
     const mid = slice(r, fill);
-    if (i % band === 0) {   // a hairline between colour bands
-      ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(Math.cos(mid - (r.to - r.from + 1) * step / 2) * rs, Math.sin(mid - (r.to - r.from + 1) * step / 2) * rs);
+    {   // a hairline between slices
+      const a = mid - (r.to - r.from + 1) * step / 2;
+      ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(Math.cos(a) * rs, Math.sin(a) * rs);
       ctx.strokeStyle = "rgba(8,18,57,.45)"; ctx.lineWidth = Math.max(1, k); ctx.stroke();
     }
     label(r, mid, ink);

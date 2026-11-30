@@ -1276,15 +1276,15 @@ function drawLens() {
   if (W.deco || !W.total) return;
   const total = W.total, n = W.runs.length;
   const a = (((90 - W.theta) % 360) + 360) % 360, u = a / 360 * total, cur = Math.min(total, Math.floor(u) + 1);
-  const x0 = R * 0.27, x1 = R * 0.925, h = R * 0.15, rad = h * 0.55, rs = R * 0.935;
-  const om = Math.max(12, 360 / total) * Math.PI / 180;   // the width each ticket gets inside the lens
+  const x0 = R * 0.25, x1 = R * 0.925, h = R * 0.19, rad = h * 0.5, rs = R * 0.935;
+  const om = Math.max(15, 360 / total) * Math.PI / 180;   // the width each ticket gets inside the lens
   const box = () => { ctx.beginPath(); if (ctx.roundRect) ctx.roundRect(x0, -h, x1 - x0, h * 2, rad); else ctx.rect(x0, -h, x1 - x0, h * 2); };
   ctx.save();
   ctx.shadowColor = "rgba(0,0,0,.55)"; ctx.shadowBlur = R * 0.06; ctx.shadowOffsetY = R * 0.015;
   box(); ctx.fillStyle = "#081239"; ctx.fill();
   ctx.restore();
   ctx.save(); box(); ctx.clip();
-  const font = Math.min(R * 0.1, om * R * 0.5 * 0.85), reach = Math.ceil(Math.atan2(h, x0) / om) + 1;
+  const font = Math.min(R * 0.115, om * R * 0.5 * 0.85), reach = Math.ceil(Math.atan2(h, x0) / om) + 1;
   for (let d = -reach; d <= reach; d++) {
     const j = ((cur - 1 + d) % total + total) % total + 1;   // wraps round the wheel
     const a0 = (cur - 1 + d - u) * om, a1 = a0 + om, nm = W.names ? W.names[j] : null;

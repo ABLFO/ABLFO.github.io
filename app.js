@@ -68,8 +68,8 @@ const fmt = n => Number(n).toLocaleString("en-US");
 // CauseMatch puts an apostrophe in front of numbers so Excel keeps them as text; drop it.
 const norm = s => String(s ?? "").replace(/\s+/g, " ").trim().replace(/^'(?=\S)/, "");
 // Names shown differently from how CauseMatch has them (matched ignoring case, spacing and any title already there).
-const NAME_FIXES = { "zev munk": "Dr. Zev Munk" };
-const fixName = s => { const k = norm(s).toLowerCase().replace(/^dr\.?\s+/, ""); return NAME_FIXES[k] || norm(s); };
+const NAME_FIXES = { "zev munk": "Dr. Zev Munk", "chaim helprin": "Rabbi Chaim Helprin" };
+const fixName = s => { const k = norm(s).toLowerCase().replace(/^(dr\.?|rabbi)\s+/, ""); return NAME_FIXES[k] || norm(s); };
 const store = {
   get(k, d) { try { const v = localStorage.getItem("tga-raffle:" + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
   set(k, v) { try { localStorage.setItem("tga-raffle:" + k, JSON.stringify(v)); } catch {} },
@@ -301,7 +301,7 @@ const WATCH_HTML = `
     <h2 id="wWinH">The prizes</h2>
     <div class="w-grid" id="wGrid"></div>
   </section>
-  <img class="sponsors" src="img/sponsors.jpg" alt="Thank you to our sponsors">
+  <img class="sponsors" src="img/sponsors.jpg?v=2" alt="Thank you to our sponsors">
   <p class="w-foot">When a drawing starts, this page switches to it by itself. Keep it open. · <a href="#run" id="orgLink">Organizers</a></p>
 </div>`;
 function renderWatch() {
@@ -504,7 +504,7 @@ const DESK_HTML = `
     <p class="muted small">To change the organizer password, ask Claude to issue a new one; the page is updated with it.</p>
   </section>
 
-  <img class="sponsors" src="img/sponsors.jpg" alt="Thank you to our sponsors">
+  <img class="sponsors" src="img/sponsors.jpg?v=2" alt="Thank you to our sponsors">
 </div>`;
 
 const STAGE_HTML = `
@@ -551,7 +551,7 @@ const STAGE_HTML = `
   </div>
   <div class="stage-bot" id="stControls"></div>
   <div class="st-winners" id="stWinners"></div>
-  <img class="stage-sponsors" src="img/sponsors.jpg" alt="Thank you to our sponsors">
+  <img class="stage-sponsors" src="img/sponsors.jpg?v=2" alt="Thank you to our sponsors">
   <canvas class="fx" id="fx" aria-hidden="true"></canvas>
 </div>
 <button class="sound-btn" id="soundBtn" type="button" hidden></button>

@@ -243,30 +243,32 @@ function build(tables, live) {
   }
   const order = [...camps.values()].sort((a, b) => a.year - b.year || (a.kind === b.kind ? 0 : a.kind === "campaign" ? -1 : 1) || String(a.first).localeCompare(String(b.first)));
   order.forEach((c, i) => c.i = i);
-  // people: the same email, or the same full name, is the same household
-  const parent = new Map(), find = k => { while (parent.get(k) !== k) { parent.set(k, parent.get(parent.get(k))); k = parent.get(k); } return k; };
-  const add = k => { if (!parent.has(k)) parent.set(k, k); }, union = (a, b) => { add(a); add(b); const ra = find(a), rb = find(b); if (ra !== rb) parent.set(rb, ra); };
-  gifts.forEach((g, i) => {
-    const keys = [g.email && "e:" + g.email, nameKey(g.name) && "n:" + nameKey(g.name)].filter(Boolean);
-    if (!keys.length) keys.push("g:" + i);
-    keys.forEach(add); for (let k = 1; k < keys.length; k++) union(keys[0], keys[k]);
-    g._k = keys[0];
-  });
+  // students: one name per student, whatever spelling or "family" label a campaign used
+  const studentFix = canonStudents(gifts, camps);
+  for (const g of gifts) { g.studentRaw = g.student; if (g.student) g.student = studentFix.map.get(g.student) ?? g.student; }
+  // people: see sameDonors() for how gifts are matched to one donor
+  const { groups, review } = sameDonors(gifts);
   const people = new Map();
-  for (const g of gifts) {
-    const id = find(g._k);
+  gifts.forEach((g, i) => {
+    const id = groups[i];
     let p = people.get(id);
-    if (!p) people.set(id, p = { id, gifts: [], by: new Map() });
+    if (!p) people.set(id, p = { id, gifts: [], by: new Map(), thru: new Map() });
     p.gifts.push(g);
     const c = camps.get(g.camp), b = p.by.get(c) || { amt: 0, n: 0, perks: [], students: [], last: null };
     b.amt += g.amt; b.n++; b.perks.push(...g.perks); if (g.student) b.students.push(g.student); if (g.day && (!b.last || g.day > b.last)) b.last = g.day;
     p.by.set(c, b);
-  }
+    if (g.student) { const t = p.thru.get(g.student) || { amt: 0, n: 0, camps: new Map() }; t.amt += g.amt; t.n++; t.camps.set(c, (t.camps.get(c) || 0) + g.amt); p.thru.set(g.student, t); }
+  });
   for (const p of people.values()) {
     const gs = [...p.gifts].sort((a, b) => (camps.get(a.camp).i - camps.get(b.camp).i) || ((a.t || 0) - (b.t || 0)));
     const latest = k => { for (let i = gs.length - 1; i >= 0; i--) if (gs[i][k]) return gs[i]; return null; };
-    const n = latest("name"); p.name = n ? n.name : "(no name)"; p.first = n ? n.first : "";
+    // the name used most often, the latest one on a tie
+    const names = new Map(); gs.forEach((g, i) => { if (g.name) { const e = names.get(g.name) || { n: 0, i: 0, g }; e.n++; e.i = i; e.g = g; names.set(g.name, e); } });
+    const nb = [...names.values()].sort((a, b) => b.n - a.n || b.i - a.i)[0];
+    p.name = nb ? nb.g.name : "(no name)"; p.first = nb ? nb.g.first : "";
+    p.names = [...names.keys()].filter(n => n !== p.name);
     p.email = latest("email")?.email || "";
+    p.emails = [...new Set(gs.map(g => g.email).filter(Boolean))];
     const ph = latest("phone"); p.phone = ph ? ph.phone : ""; p.us = ph ? ph.us : true;
     const loc = latest("city"); p.city = loc ? [loc.city, loc.state].filter(Boolean).join(", ") : "";
     p.students = [...new Set(gs.filter(g => g.student).reverse().map(g => g.student))];
@@ -274,7 +276,139 @@ function build(tables, live) {
     p.firstCamp = camps.get(gs[0].camp); p.lastCamp = camps.get(gs[gs.length - 1].camp);
     p.private = gs.some(g => g.private);
   }
-  return { camps: order, campByKey: camps, people: [...people.values()], gifts };
+  const byGift = new Map(); for (const p of people.values()) for (const g of p.gifts) byGift.set(g, p);
+  for (const r of review) { r.a = byGift.get(r.ga); r.b = byGift.get(r.gb); }
+  const list = [...people.values()];
+  return { camps: order, campByKey: camps, people: list, gifts, studentFix: studentFix.notes, review: lookAlikes(list, review) };
+}
+
+/* ---------- Matching students and donors ----------
+   CauseMatch gets names typed in many ways. A student shows up as
+   "Esti Glazer" one year and "Esther Glazer" the next, or as "Toso
+   Family"; a donor gives under two emails, or two different people
+   share a name. These rules decide what counts as the same. */
+const NICK = [["esti", "esther"], ["estie", "esther"], ["rivky", "rivka"], ["suri", "sara"], ["suri", "sarah"], ["miri", "miriam"], ["chavi", "chava"]];
+const swapped = (a, b) => { if (a.length !== b.length || a === b) return false; const d = [...a].map((ch, i) => ch !== b[i] ? i : -1).filter(i => i >= 0); return d.length === 2 && d[1] === d[0] + 1 && a[d[0]] === b[d[1]] && a[d[1]] === b[d[0]]; };
+function editOne(a, b) { // one letter added, dropped or changed
+  if (Math.abs(a.length - b.length) > 1 || a === b) return false;
+  let i = 0, j = 0, e = 0;
+  while (i < a.length && j < b.length) { if (a[i] === b[j]) { i++; j++; continue; } if (++e > 1) return false; if (a.length > b.length) i++; else if (b.length > a.length) j++; else { i++; j++; } }
+  return e + (a.length - i) + (b.length - j) <= 1;
+}
+function sameFirst(a, b) { // the first-name part of two spellings of a student's name
+  const fa = a.split(" "), fb = b.split(" ");
+  if (fa[0] === fb[0]) return true; // Rachel / Rachel Leah, Chaya E / Chaya Emunah
+  if (NICK.some(([x, y]) => (fa[0] === x && fb[0] === y) || (fa[0] === y && fb[0] === x))) return true;
+  return swapped(fa[0], fb[0]); // Neomi / Noemi
+}
+function canonStudents(gifts, camps) {
+  const raw = new Map(); // spelling -> { n, last, camps }
+  for (const g of gifts) if (g.student) {
+    const e = raw.get(g.student) || { n: 0, last: -1, camps: new Set() }, i = camps.get(g.camp).i;
+    e.n++; e.last = Math.max(e.last, i); e.camps.add(i); raw.set(g.student, e);
+  }
+  const titled = s => /^(mrs?|ms|miss|dr|rabbi|rebbetzin|rav|reb|morah|chacham|the)\b\.?/i.test(s);
+  const family = s => /\bfamil(y|ies)\b/i.test(s);
+  const couple = s => /&|\band\b|,/i.test(s) || /\balumn/i.test(s); // parents, couples and teams ambassador too
+  const words = s => studentKey(s).split(" ").filter(Boolean);
+  const map = new Map(), notes = [];
+  // people's names: group by last name, then join spellings of the same first name
+  const bySur = new Map();
+  for (const s of raw.keys()) { const w = words(s); if (titled(s) || family(s) || couple(s) || w.length < 2) continue; const k = w[w.length - 1]; if (!bySur.has(k)) bySur.set(k, []); bySur.get(k).push(s); }
+  const canonList = [];
+  for (const [, list] of bySur) {
+    const groups = [];
+    for (const s of list.sort((a, b) => raw.get(b).last - raw.get(a).last || raw.get(b).n - raw.get(a).n)) {
+      const first = words(s).slice(0, -1).join(" ");
+      // two spellings used side by side in one campaign are two girls, not one
+      const g = groups.find(gr => sameFirst(gr.first, first) && !gr.members.some(m => [...raw.get(m).camps].some(i => raw.get(s).camps.has(i))));
+      if (g) g.members.push(s); else groups.push({ first, members: [s] });
+    }
+    for (const g of groups) { const canon = g.members[0]; canonList.push(canon); for (const m of g.members) { map.set(m, canon); if (m !== canon) notes.push({ from: m, to: canon, why: "another spelling of the same name" }); } }
+  }
+  // "Medetsky Family": the one student with that last name, if there is exactly one
+  for (const s of raw.keys()) {
+    if (map.has(s)) continue;
+    if (family(s)) {
+      const sur = words(s).filter(w => !/^famil/.test(w));
+      const hits = sur.length === 1 ? canonList.filter(c => words(c).slice(-1)[0] === sur[0]) : [];
+      if (hits.length === 1) { map.set(s, hits[0]); notes.push({ from: s, to: hits[0], why: "the only student with that last name" }); continue; }
+      const label = sur.length === 1 ? sur[0][0].toUpperCase() + sur[0].slice(1) + " family" : s;
+      map.set(s, label); if (hits.length > 1) notes.push({ from: s, to: label, why: `kept as a family: ${hits.join(", ")} share that name` });
+      continue;
+    }
+    map.set(s, s);
+  }
+  return { map, notes };
+}
+function sameDonors(gifts) {
+  const parent = new Map(), find = k => { while (parent.get(k) !== k) { parent.set(k, parent.get(parent.get(k))); k = parent.get(k); } return k; };
+  const add = k => { if (!parent.has(k)) parent.set(k, k); }, union = (a, b) => { add(a); add(b); const ra = find(a), rb = find(b); if (ra !== rb) parent.set(rb, ra); return ra; };
+  const phoneKey = g => { const d = g.phone.replace(/\D/g, ""), t = g.us ? d.slice(-10) : d; return t.length >= 10 && !/^(\d)\1+$/.test(t) ? "p:" + t : ""; };
+  // 1. the same email or the same phone number is the same donor (a household shares one)
+  gifts.forEach((g, i) => { const n = "g:" + i; add(n); for (const k of [g.email && "e:" + g.email, phoneKey(g)].filter(Boolean)) union(n, k); });
+  // 2. the same full name is the same donor too, unless the two live in different cities
+  const cityOf = g => g.city.toLowerCase().replace(/[^a-z]/g, "");
+  const where = new Map(), contacts = new Set();
+  gifts.forEach((g, i) => {
+    const r = find("g:" + i);
+    if (g.city) { if (!where.has(r)) where.set(r, new Set()); where.get(r).add(cityOf(g)); }
+    if (g.email || phoneKey(g)) contacts.add(r);
+  });
+  const byName = new Map();
+  gifts.forEach((g, i) => { const k = nameKey(g.name); if (!k) return; if (!byName.has(k)) byName.set(k, []); byName.get(k).push(i); });
+  const review = [];
+  for (const [, idx] of byName) {
+    for (const i of idx) {
+      const ra = find("g:" + idx[0]), rb = find("g:" + i); if (ra === rb) continue;
+      const ca = where.get(ra), cb = where.get(rb);
+      if (ca && cb && ![...ca].some(c => cb.has(c))) { // two people with one name
+        if (!review.some(r => r.kind === "apart" && r.key === idx[0])) review.push({ kind: "apart", key: idx[0], ga: gifts[idx[0]], gb: gifts[i], why: `same name, different cities (${gifts[idx[0]].city || [...ca][0]} and ${gifts[i].city})` });
+        continue;
+      }
+      const both = contacts.has(ra) && contacts.has(rb);
+      const r = union(ra, rb), other = r === ra ? rb : ra;
+      if (ca || cb) where.set(r, new Set([...(ca || []), ...(cb || [])]));
+      if (contacts.has(other)) contacts.add(r);
+      if (both) review.push({ kind: "merged", ga: gifts[idx[0]], gb: gifts[i], why: "same name under a different email or phone; counted as one donor" });
+    }
+  }
+  return { groups: gifts.map((g, i) => find("g:" + i)), review };
+}
+// names close enough that someone should look: "Avigail" and "Avigayil Cohen", or "Rivka Cohen" and "Moshe and Rivka Cohen"
+function lookAlikes(people, review) {
+  const out = [], seen = new Set();
+  for (const r of review) { if (!r.a || !r.b) continue; const k = r.kind + [r.a.id, r.b.id].sort().join("|"); if (seen.has(k)) continue; seen.add(k); out.push(r); }
+  const bySur = new Map();
+  for (const p of people) { const k = nameKey(p.name); if (!k) continue; const w = k.split(" "); const s = w[w.length - 1]; if (!bySur.has(s)) bySur.set(s, []); bySur.get(s).push({ p, w: w.slice(0, -1) }); }
+  for (const [, list] of bySur) {
+    if (list.length > 80) continue;
+    for (let i = 0; i < list.length; i++) for (let j = i + 1; j < list.length; j++) {
+      const A = list[i], B = list[j], fa = A.w.join(" "), fb = B.w.join(" ");
+      if (!fa || !fb) continue;
+      let why = "";
+      if (A.w.length !== B.w.length && (A.w.every(x => B.w.includes(x)) || B.w.every(x => A.w.includes(x)))) why = "one name holds the other (a couple and one of them?)";
+      else if (fa.length >= 4 && fb.length >= 4 && (editOne(fa, fb) || swapped(fa, fb))) why = "first names one letter apart";
+      if (why) out.push({ kind: "maybe", a: A.p, b: B.p, why });
+    }
+  }
+  return out;
+}
+// the current student most likely to reach a past donor: recent, larger giving through a student who is selling now
+function ownerFor(p, cur, active) {
+  let best = null, score = 0;
+  for (const [s, t] of p.thru) {
+    if (!active.has(s)) continue;
+    let v = 0; for (const [c, amt] of t.camps) if (c.i < cur.i) v += (amt + 18) * Math.pow(0.6, Math.max(0, cur.i - c.i - 1)) * (c.kind === cur.kind ? 1.5 : 1);
+    if (v > score) { score = v; best = s; }
+  }
+  return best;
+}
+function activeStudents(cur) { return new Set(cur.gifts.map(g => g.student).filter(Boolean)); }
+function thruText(p, cur, active) {
+  return [...p.thru].filter(([, t]) => [...t.camps.keys()].some(c => c.i < cur.i))
+    .sort((a, b) => b[1].amt - a[1].amt)
+    .map(([s, t]) => `${s} ${[...t.camps.keys()].filter(c => c.i < cur.i).sort((x, y) => y.i - x.i).map(short).join(" ")}${active.has(s) ? "" : " (not selling now)"}`).join(" · ");
 }
 
 function anchorDay(c) {
@@ -365,7 +499,7 @@ async function openPack() {
 const ST = {
   ctx: null, root: null, tab: "today", tables: [], pack: null, packTried: false, model: null, dirty: true,
   marks: {}, cmp: null, cur: null, align: "night",
-  contact: { seg: "lastRaffle", q: "", student: "", need: "any", hideDone: true, show: 150, sort: "score" },
+  contact: { seg: "students", q: "", student: "", need: "any", hideDone: true, show: 150, sort: "score" },
   loaded: false,
 };
 function liveTable() {
@@ -397,9 +531,22 @@ async function loadDevice() {
 }
 
 /* ---------- Reading files the organizer drops in ---------- */
+// a file holding this year's raffle also goes to the Draw desk, so one upload feeds the drawing and the analysis
+function holdsThisRaffle(t) {
+  const live = liveTable(), liveCamps = live ? new Set(giftsFrom(live, 0).map(g => g.camp)) : null;
+  const year = +todayHouston().slice(0, 4), gifts = giftsFrom(t, 0);
+  const camps = new Set(gifts.map(g => g.camp));
+  for (const c of camps) {
+    if (liveCamps && liveCamps.has(c)) return true;
+    const days = gifts.filter(g => g.camp === c && g.day).map(g => g.day).sort();
+    const info = campInfo(c, days.length ? +days[0].slice(0, 4) : 0);
+    if (info.kind === "raffle" && info.year >= year && days.length) return true;
+  }
+  return false;
+}
 async function readFiles(files) {
   if (!window.XLSX) { toast("The spreadsheet reader didn't load. Check the connection and reload the page."); return; }
-  let added = 0, skipped = [];
+  let added = 0, skipped = [], toDesk = null;
   for (const f of files) {
     try {
       const wb = XLSX.read(await f.arrayBuffer(), { type: "array", raw: true, cellDates: false });
@@ -407,15 +554,17 @@ async function readFiles(files) {
       for (const sn of wb.SheetNames) {
         const aoa = XLSX.utils.sheet_to_json(wb.Sheets[sn], { header: 1, defval: "", raw: true, blankrows: false });
         const t = trimTable(aoa, wb.SheetNames.length > 1 ? `${f.name} (${sn})` : f.name);
-        if (t) { t.id = `${f.name}|${sn}|${f.size}`; t.added = new Date().toISOString(); ST.tables = ST.tables.filter(x => x.id !== t.id); ST.tables.push(t); got++; }
+        if (t) { t.id = `${f.name}|${sn}|${f.size}`; t.added = new Date().toISOString(); ST.tables = ST.tables.filter(x => x.id !== t.id); ST.tables.push(t); got++; if (!toDesk && holdsThisRaffle(t)) toDesk = f; }
       }
       if (got) added += got; else skipped.push(f.name);
     } catch { skipped.push(f.name); }
   }
   ST.dirty = true;
   const saved = added ? await saveTables() : true;
+  let desk = false;
+  if (toDesk && ST.ctx && ST.ctx.loadRaffle) { try { await ST.ctx.loadRaffle(toDesk); desk = true; } catch {} }
   toast(added ? `Added ${added} ${added === 1 ? "sheet" : "sheets"} of donations${saved ? ", saved on this device" : " (couldn't save on this device; they stay until you sign out)"}.` + (skipped.length ? ` Skipped ${skipped.join(", ")}: no donation list found.` : "")
-    : `No donation list found in ${skipped.join(", ")}. Use a CauseMatch donations export (.csv or .xlsx).`);
+    : `No donation list found in ${skipped.join(", ")}. Use a CauseMatch donations export (.csv or .xlsx).`) + (desk ? ` ${toDesk.name} is on the Draw desk too.` : "");
   render();
 }
 
@@ -427,7 +576,9 @@ function shell() {
   ST.root.replaceChildren(
     el("div", { class: "step-head" },
       el("div", { class: "lab" }, el("h2", { text: "Campaign analysis" })),
-      el("span", { class: "muted small", id: "anaWhat" })),
+      el("span", { class: "muted small", id: "anaWhat" }),
+      el("label", { class: "btn small primary", for: "anaTopFile", title: "Any CauseMatch export. This year's raffle goes to the Draw desk too.", text: "Upload new CauseMatch export" }),
+      (() => { const i = el("input", { type: "file", id: "anaTopFile", multiple: true, accept: ".csv,.xlsx,.xls", hidden: true }); i.addEventListener("change", e => { const f = [...e.target.files]; e.target.value = ""; if (f.length) readFiles(f); }); return i; })()),
     el("div", { class: "ana-tabs", role: "tablist", id: "anaTabs" }, TABS.map(([k, label]) =>
       el("button", { type: "button", role: "tab", class: "ana-tab", "aria-selected": String(ST.tab === k), "data-k": k, text: label, onclick: () => { ST.tab = k; try { sessionStorage.setItem("tga-raffle:anaTab", k); } catch {} render(); } }))),
     el("div", { id: "anaBody", class: "ana-body" }));
@@ -578,6 +729,8 @@ function tickets(c) {
 
 /* ----- Who to contact ----- */
 const SEGS = [
+  ["students", "Each student's people"],
+  ["office", "Past donors with no student now"],
   ["lastRaffle", "Gave last time, not yet now"],
   ["spring", "Gave to the other campaign, not this one"],
   ["lapsed", "Anyone who ever gave, not yet now"],
@@ -587,9 +740,18 @@ const SEGS = [
 ];
 function segment(M, cur, prev, seg) {
   const other = M.camps.filter(c => c.kind !== cur.kind && c.i < cur.i).pop();
-  const P = M.people, notCur = p => !p.by.has(cur);
+  const P = M.people, notCur = p => !p.by.has(cur), active = activeStudents(cur), past = p => [...p.by.keys()].some(c => c.i < cur.i);
+  const owner = new Map();
   let list;
-  if (seg === "lastRaffle") list = prev ? P.filter(p => p.by.has(prev) && notCur(p)) : [];
+  if (seg === "students" || seg === "office") {
+    // every past donor once: with the current student they've given through before, unless already in through her now
+    list = P.filter(p => {
+      if (!past(p)) return false;
+      const o = ownerFor(p, cur, active); owner.set(p, o);
+      if (seg === "office") return !o && notCur(p);
+      return o && !(p.by.has(cur) && p.by.get(cur).students.includes(o));
+    });
+  } else if (seg === "lastRaffle") list = prev ? P.filter(p => p.by.has(prev) && notCur(p)) : [];
   else if (seg === "spring") list = other ? P.filter(p => p.by.has(other) && notCur(p)) : [];
   else if (seg === "lapsed") list = P.filter(p => notCur(p) && [...p.by.keys()].some(c => c.i < cur.i));
   else if (seg === "upgrade") list = prev ? P.filter(p => p.by.has(cur) && p.by.has(prev) && p.by.get(cur).amt < p.by.get(prev).amt) : [];
@@ -599,7 +761,10 @@ function segment(M, cur, prev, seg) {
     const pa = prev && p.by.has(prev) ? p.by.get(prev).amt : 0, oa = other && p.by.has(other) ? p.by.get(other).amt : 0, ca = p.by.has(cur) ? p.by.get(cur).amt : 0;
     const base = pa || (seg === "single" ? 0 : Math.min(oa, 500)) || Math.min(p.total / Math.max(1, p.by.size), 500);
     const score = seg === "upgrade" ? pa - ca : pa * 3 + oa + p.total / 4 + (p.lastCamp && p.lastCamp.i >= cur.i - 2 ? 50 : 0);
-    return { p, pa, oa, ca, score, ask: suggestAsk(seg === "upgrade" ? pa : base, ca, seg), other };
+    const o = owner.get(p) || null, b = p.by.get(cur);
+    const nowVia = b ? [...new Set(b.students)].filter(s => s !== o) : [];
+    const note = b ? `In now: ${money(b.amt)}${nowVia.length ? " via " + nowVia.join(", ") : b.students.length ? "" : " with no student named"}` : "";
+    return { p, pa, oa, ca, score, ask: suggestAsk(seg === "upgrade" ? pa : base, ca, seg), other, owner: o, note, thru: thruText(p, cur, active) };
   });
 }
 function history(p, M) {
@@ -610,18 +775,21 @@ function viewContact(M, cur) {
   if (!cur) return empty();
   const prev = M.campByKey.get(ST.cmp), C = ST.contact;
   let rows = segment(M, cur, prev, C.seg);
-  const students = [...new Set(rows.flatMap(r => r.p.students))].sort((a, b) => a.localeCompare(b));
+  const stuOf = r => r.owner ? [r.owner] : r.p.students;
+  const students = [...new Set(rows.flatMap(stuOf))].sort((a, b) => a.localeCompare(b));
   const q = C.q.trim().toLowerCase();
   rows = rows.filter(r => (!q || [r.p.name, r.p.email, r.p.phone, r.p.city, ...r.p.students].join(" ").toLowerCase().includes(q))
-    && (!C.student || r.p.students.some(s => studentKey(s) === studentKey(C.student)))
+    && (!C.student || stuOf(r).some(s => studentKey(s) === studentKey(C.student)))
     && (C.need === "any" || (C.need === "phone" ? r.p.phone : C.need === "email" ? r.p.email : (r.p.phone || r.p.email)))
     && (!C.hideDone || !ST.marks[r.p.id]));
-  const sorters = { score: (a, b) => b.score - a.score, name: (a, b) => a.p.name.localeCompare(b.p.name), total: (a, b) => b.p.total - a.p.total };
+  const sorters = { score: C.seg === "students" ? (a, b) => (C.student ? 0 : a.owner.localeCompare(b.owner)) || b.score - a.score : (a, b) => b.score - a.score, name: (a, b) => a.p.name.localeCompare(b.p.name), total: (a, b) => b.p.total - a.p.total };
   rows.sort(sorters[C.sort] || sorters.score);
   const done = segment(M, cur, prev, C.seg).filter(r => ST.marks[r.p.id]).length;
   const out = [picker()];
   out.push(el("div", { class: "ana-segs" }, SEGS.map(([k, l]) => el("button", { type: "button", class: "btn small" + (C.seg === k ? " primary" : ""), text: l, onclick: () => { C.seg = k; C.show = 150; render(); } }))));
   const segNote = {
+    students: `Every past donor, once, with the student now selling who they've given through before (the most recent and largest counts most). People already in ${cur.label} through that student are left off; people in through someone else stay, with a note, since their own student may get more.`,
+    office: `Past donors not in ${cur.label} yet whose students aren't selling now (graduated, or not started), or who never had a student named. For the office, or to hand to a student.`,
     lastRaffle: prev ? `People who gave to ${prev.label} and haven't given to ${cur.label}. Start at the top: they gave the most last time.` : "Pick a campaign to compare with above.",
     spring: `People who gave to ${(rows[0] && rows[0].other ? rows[0].other.label : "the other campaign")} but not to ${cur.label}.`,
     lapsed: `Everyone who gave to any earlier campaign and not to ${cur.label}.`,
@@ -650,7 +818,7 @@ function viewContact(M, cur) {
     el("button", { class: "btn", type: "button", text: "Download this list (.xlsx)", onclick: () => download(rows, cur, prev, false) }),
     el("button", { class: "btn", type: "button", text: "One tab per student (.xlsx)", onclick: () => download(rows, cur, prev, true) })));
   const shown = rows.slice(0, C.show);
-  out.push(table(["Name", "Gave before", "Suggested ask", "Through", "Reach them", "Reached"], shown.map(r => contactRow(r, M)), { tall: true }));
+  out.push(table(["Name", "Gave before", "Suggested ask", C.seg === "students" ? "Her student, and history" : "Through", "Reach them", "Reached"], shown.map(r => contactRow(r, M)), { tall: true }));
   if (rows.length > shown.length) out.push(el("div", { class: "row" }, el("button", { class: "btn", type: "button", text: `Show ${Math.min(150, rows.length - shown.length)} more of ${num(rows.length - shown.length)}`, onclick: () => { C.show += 150; render(); } })));
   out.push(el("p", { class: "small muted", text: "Gave before: R is a raffle and S a spring campaign, with the year. Marks are kept on this device only." }));
   return out;
@@ -672,7 +840,8 @@ function contactRow(r, M) {
     td(el("div", null, el("strong", { text: p.name }), p.city ? el("div", { class: "muted small", text: p.city }) : null)),
     td(el("span", { class: "small", text: history(p, M) })),
     td(el("span", { class: "small", text: r.ask })),
-    td(el("span", { class: "small", text: p.students.slice(0, 2).join(", ") || "–" })),
+    td(el("div", { class: "small" }, r.owner ? el("strong", { text: r.owner }) : null, r.note ? el("div", { class: "ana-note", text: r.note }) : null,
+      el("div", { class: "muted", text: r.thru || p.students.slice(0, 2).join(", ") || "–" }), p.names && p.names.length ? el("div", { class: "muted", text: "Also as " + p.names.slice(0, 2).join(", ") }) : null)),
     td(reach), td(btn));
 }
 async function copy(text, ok) {
@@ -681,12 +850,12 @@ async function copy(text, ok) {
 }
 function download(rows, cur, prev, perStudent) {
   if (!window.XLSX) { toast("The spreadsheet tool didn't load. Reload the page and try again."); return; }
-  const head = ["Name", "Phone", "Email", "City", "Gave before", "Suggested ask", "Student", prev ? `${prev.label} $` : "Last time $", "Total ever $", "Reached"];
-  const line = r => [r.p.name, r.p.phone ? fmtPhone(r.p) : "", r.p.email, r.p.city, history(r.p), r.ask, r.p.students.join(", "), r.pa || "", Math.round(r.p.total), ST.marks[r.p.id] ? ST.marks[r.p.id].at.slice(0, 10) : ""];
+  const head = ["Name", "Phone", "Email", "City", "Gave before", "Suggested ask", "Student to ask", "Note", "Students over the years", prev ? `${prev.label} $` : "Last time $", "Total ever $", "Reached"];
+  const line = r => [r.p.name, r.p.phone ? fmtPhone(r.p) : "", r.p.email, r.p.city, history(r.p), r.ask, r.owner || "", r.note || "", r.thru || r.p.students.join(", "), r.pa || "", Math.round(r.p.total), ST.marks[r.p.id] ? ST.marks[r.p.id].at.slice(0, 10) : ""];
   const wb = XLSX.utils.book_new();
   if (perStudent) {
     const groups = new Map();
-    for (const r of rows) { const s = r.p.students[0] || "No student"; if (!groups.has(s)) groups.set(s, []); groups.get(s).push(r); }
+    for (const r of rows) { const s = r.owner || r.p.students[0] || "No student"; if (!groups.has(s)) groups.set(s, []); groups.get(s).push(r); }
     const used = new Set();
     for (const [s, list] of [...groups].sort((a, b) => b[1].length - a[1].length)) {
       let n = s.replace(/[\\\/?*\[\]:]/g, "").slice(0, 28) || "Sheet"; while (used.has(n)) n = n.slice(0, 26) + used.size; used.add(n);
@@ -738,20 +907,66 @@ function viewPrizes(M, cur) {
 }
 
 /* ----- Students ----- */
+function giftTickets(g) { let n = 0; for (const p of g.perks) for (const k of Object.values(ticketsFor(p.title))) n += k * p.qty; return n; }
 function viewStudents(M, cur) {
   if (!cur) return empty();
   const prev = M.campByKey.get(ST.cmp), out = [picker()];
   const other = M.camps.filter(c => c.kind !== cur.kind && c.i < cur.i).pop();
-  const S = new Map(), get = s => { const k = studentKey(s); if (!S.has(k)) S.set(k, { name: s, cur: 0, curN: 0, prev: 0, other: 0, left: 0, leftAmt: 0 }); return S.get(k); };
-  for (const g of cur.gifts) if (g.student) { const e = get(g.student); e.cur += g.amt; e.curN++; }
+  const active = activeStudents(cur), owners = segment(M, cur, prev, "students");
+  const S = new Map(), get = s => { if (!S.has(s)) S.set(s, { name: s, cur: 0, curN: 0, tix: 0, donors: new Set(), fresh: 0, back: 0, prev: 0, other: 0, left: 0, leftAmt: 0, big: 0 }); return S.get(s); };
+  const personOf = new Map(); for (const p of M.people) for (const g of p.gifts) personOf.set(g, p);
+  for (const g of cur.gifts) if (g.student) {
+    const e = get(g.student), p = personOf.get(g); e.cur += g.amt; e.curN++; e.tix += giftTickets(g); e.big = Math.max(e.big, g.amt);
+    if (p && !e.donors.has(p)) { e.donors.add(p); if (p.firstCamp === cur) e.fresh++; else if (prev && p.by.has(prev)) e.back++; }
+  }
   if (prev) for (const g of prev.gifts) if (g.student) get(g.student).prev += g.amt;
   if (other) for (const g of other.gifts) if (g.student) get(g.student).other += g.amt;
-  for (const p of M.people) if (!p.by.has(cur) && p.students[0] && [...p.by.keys()].some(c => c.i < cur.i)) { const e = get(p.students[0]); e.left++; e.leftAmt += (prev && p.by.get(prev)?.amt) || 0; }
-  const list = [...S.values()].filter(e => e.cur || e.prev || e.other || e.left).sort((a, b) => b.cur - a.cur || b.left - a.left);
-  out.push(el("p", { class: "small muted", text: `"Left to ask" counts past donors who last gave through that student and aren't in ${cur.label} yet. The button gives that student's list.` }));
-  out.push(table(["Student", `${cur.label} $`, "Orders", ...(prev ? [`${prev.label} $`] : []), ...(other ? [`${other.label} $`] : []), "Left to ask", ""], list.map(e => el("tr", null,
-    td(e.name), td(money(e.cur), true), td(num(e.curN), true), ...(prev ? [td(e.prev ? money(e.prev) : "–", true)] : []), ...(other ? [td(e.other ? money(e.other) : "–", true)] : []), td(num(e.left), true),
-    td(e.left ? el("button", { class: "btn small", type: "button", text: "Her list", onclick: () => { ST.tab = "contact"; ST.contact.seg = "lapsed"; ST.contact.student = e.name; ST.contact.q = ""; render(); } }) : "")))));
+  for (const r of owners) { const e = get(r.owner); e.left++; e.leftAmt += r.pa || 0; }
+  const list = [...S.values()].filter(e => active.has(e.name) || e.left);
+
+  // leaderboards
+  const board = (title, key, fmt, unit) => {
+    const top = list.filter(e => e[key] > 0).sort((a, b) => b[key] - a[key]).slice(0, 5);
+    return el("div", { class: "ana-board" }, el("h4", { text: title }), el("ol", null, top.map(e => el("li", null, el("span", { text: e.name }), el("b", { text: fmt(e[key]) + (unit ? " " + unit : "") })))));
+  };
+  out.push(el("h3", { text: `${cur.label} leaderboard` }));
+  const hasTix = list.some(e => e.tix > 0);
+  out.push(el("div", { class: "ana-boards" },
+    board("Most raised", "cur", money), board("Most gifts", "curN", num, ""), hasTix ? board("Most raffle tickets sold", "tix", num, "") : null,
+    board("Most new donors", "fresh", num, ""), board("Biggest single gift", "big", money)));
+
+  // fun facts
+  const facts = [], gifts = [...cur.gifts].filter(g => g.t).sort((a, b) => a.t - b.t);
+  const nameOf = g => g.private ? "a private donor" : (personOf.get(g)?.name || g.name);
+  if (gifts.length) facts.push(`First gift in: ${nameOf(gifts[0])}, ${new Date(gifts[0].t).toLocaleString("en-US", { timeZone: "America/Chicago", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}${gifts[0].student ? ", through " + gifts[0].student : ""}.`);
+  const big = [...cur.gifts].sort((a, b) => b.amt - a.amt)[0];
+  if (big) facts.push(`Biggest gift: ${money(big.amt)} from ${nameOf(big)}${big.student ? ", through " + big.student : ""}.`);
+  const perDay = new Map(); for (const g of cur.gifts) if (g.day) { const e = perDay.get(g.day) || { n: 0, amt: 0 }; e.n++; e.amt += g.amt; perDay.set(g.day, e); }
+  const bestDay = [...perDay].sort((a, b) => b[1].amt - a[1].amt)[0];
+  if (bestDay) facts.push(`Best day: ${shortDay(bestDay[0])}, ${money(bestDay[1].amt)} from ${num(bestDay[1].n)} gifts.`);
+  const perHour = new Map(); for (const g of cur.gifts) if (g.hour != null) perHour.set(g.hour, (perHour.get(g.hour) || 0) + 1);
+  const bestHour = [...perHour].sort((a, b) => b[1] - a[1])[0];
+  if (bestHour) { const h = bestHour[0], t = h === 0 ? "midnight" : h === 12 ? "noon" : h < 12 ? `${h} AM` : `${h - 12} PM`; facts.push(`Busiest hour of the day: ${t}, ${num(bestHour[1])} gifts.`); }
+  const raffles = M.camps.filter(c => c.kind === cur.kind && !c.summary && c.i <= cur.i);
+  if (raffles.length > 1) { const loyal = M.people.filter(p => raffles.every(c => p.by.has(c))).length; if (loyal) facts.push(`${num(loyal)} ${loyal === 1 ? "donor has" : "donors have"} given to every ${cur.kind === "raffle" ? "raffle" : "campaign"} on file (${raffles.map(short).join(", ")}).`); }
+  const fresh = M.people.filter(p => p.firstCamp === cur).length;
+  if (fresh) facts.push(`${num(fresh)} donors are giving to TGA for the first time on file.`);
+  const fams = new Map(); for (const s of active) { const l = studentKey(s).split(" ").pop(); fams.set(l, [...(fams.get(l) || []), s]); }
+  const sis = [...fams.values()].filter(v => v.length > 1);
+  if (sis.length) { const team = sis.map(v => ({ v, amt: sum(v, s => (S.get(s) || {}).cur || 0) })).sort((a, b) => b.amt - a.amt)[0]; facts.push(`Top family team (by last name): ${team.v.join(" and ")}, ${money(team.amt)} together.`); }
+  const cities = new Map(); for (const p of M.people) if (p.by.has(cur) && p.city) cities.set(p.city, (cities.get(p.city) || 0) + 1);
+  const outOfTown = [...cities].filter(([c]) => !/houston/i.test(c)).sort((a, b) => b[1] - a[1])[0];
+  if (outOfTown) facts.push(`Most donors outside Houston: ${outOfTown[0]}, ${num(outOfTown[1])}.`);
+  out.push(el("h3", { text: "Fun facts" }), el("ul", { class: "ana-facts" }, facts.map(f => el("li", { text: f }))));
+
+  // the full table
+  out.push(el("h3", { text: "Every student" }));
+  out.push(el("p", { class: "small muted", text: `"Left to ask" counts past donors who have given through her before and aren't in ${cur.label} through her yet, each donor counted once. The button opens her list.` }));
+  out.push(table(["Student", `${cur.label} $`, "Gifts", ...(hasTix ? ["Tickets"] : []), "New donors", "Back from last time", ...(prev ? [`${prev.label} $`] : []), ...(other ? [`${other.label} $`] : []), "Left to ask", ""],
+    list.sort((a, b) => b.cur - a.cur || b.left - a.left).map(e => el("tr", null,
+      td(e.name + (active.has(e.name) ? "" : " (not selling now)")), td(money(e.cur), true), td(num(e.curN), true), ...(hasTix ? [td(num(e.tix), true)] : []), td(num(e.fresh), true), td(num(e.back), true),
+      ...(prev ? [td(e.prev ? money(e.prev) : "–", true)] : []), ...(other ? [td(e.other ? money(e.other) : "–", true)] : []), td(num(e.left), true),
+      td(e.left ? el("button", { class: "btn small", type: "button", text: "Her list", onclick: () => { ST.tab = "contact"; ST.contact.seg = "students"; ST.contact.student = e.name; ST.contact.q = ""; ST.contact.show = 150; render(); } }) : "")))));
   return out;
 }
 
@@ -790,7 +1005,7 @@ function viewData(M) {
   input.addEventListener("change", e => { const f = [...e.target.files]; e.target.value = ""; if (f.length) readFiles(f); });
   const drop = el("div", { class: "drop", id: "anaDrop" },
     el("div", { style: "display:grid;gap:4px;min-width:0" }, el("strong", { text: "Add CauseMatch donation exports" }),
-      el("span", { class: "muted small", text: "Any campaign, any year, .csv or .xlsx. A workbook with a donation list sheet works too. Files stay in this browser, saved on this device in a form that opens only after the organizer password." })),
+      el("span", { class: "muted small", text: "Any campaign, any year, .csv or .xlsx. A workbook with a donation list sheet works too. This year's raffle export also loads on the Draw desk, so one upload updates the drawing, these numbers, the lists and the downloads. Files stay in this browser, saved on this device in a form that opens only after the organizer password." })),
     el("div", { class: "row" }, el("label", { class: "btn primary", for: "anaFile", text: "Choose files" }), input));
   ["dragenter", "dragover"].forEach(t => drop.addEventListener(t, e => { e.preventDefault(); drop.classList.add("over"); }));
   ["dragleave", "drop"].forEach(t => drop.addEventListener(t, e => { e.preventDefault(); drop.classList.remove("over"); }));
@@ -807,6 +1022,17 @@ function viewData(M) {
       td(el("button", { class: "btn small", type: "button", text: "Remove", onclick: async () => { ST.tables = ST.tables.filter(x => x !== t); ST.dirty = true; await saveTables(); render(); } }))))));
     out.push(el("div", { class: "row" }, el("button", { class: "btn", type: "button", text: "Remove all files and marks from this device", onclick: async () => {
       ST.tables = []; ST.marks = {}; ST.dirty = true; await idbSet("tables", undefined); await idbSet("marks", undefined); toast("Removed from this device."); render(); } })));
+  }
+  // how names were matched
+  out.push(el("h3", { text: "How names were matched" }));
+  out.push(el("p", { class: "small muted", text: "Gifts are joined into one donor when they share an email or a phone number, or the same full name (titles like Mr. and Mrs. and \"and\" or \"&\" are ignored). Two people with the same name in different cities are kept apart. Student names typed differently across years are joined, and a \"Family\" label goes to the one student with that last name." }));
+  const fix = M.studentFix || [];
+  if (fix.length) out.push(el("h4", { text: "Student names joined" }), table(["As typed", "Counted as", "Why"], fix.map(f => el("tr", null, td(f.from), td(f.to), td(el("span", { class: "small", text: f.why }))))));
+  const rv = M.review || [], label = { merged: "Joined", apart: "Kept apart", maybe: "Maybe the same" };
+  const who = (p, g) => g ? [g.name, g.email || (g.phone ? fmtPhone(g) : ""), g.city].filter(Boolean).join(", ") : [p.name, p.email || (p.phone ? fmtPhone(p) : ""), p.city].filter(Boolean).join(", ");
+  if (rv.length) {
+    out.push(el("h4", { text: `Worth a look (${num(rv.length)})` }), el("p", { class: "small muted", text: "Close calls the rules made on their own. If one is wrong, tell Claude and the rule gets a fix." }));
+    out.push(table(["", "One", "Other", "Why"], rv.slice(0, 300).map(r => el("tr", null, td(label[r.kind]), td(el("span", { class: "small", text: who(r.a, r.ga) })), td(el("span", { class: "small", text: who(r.b, r.gb) })), td(el("span", { class: "small", text: r.why }))))));
   }
   out.push(el("p", { class: "small muted", text: "Where the files are: the 2023 to 2025 workbook is \"TGA CAMPAIGN DATA 23-25.xlsx\" in Aaron's OneDrive; the spring 2026 and raffle 2025 export is in the TGA finance Drive under TGA Campaigns and Raffles, folder 05; each campaign's export can also be downloaded from CauseMatch." }));
   return out;
@@ -826,6 +1052,6 @@ window.TGAAnalysis = {
   shown() { render(); },
   liveChanged() { ST.dirty = true; if (ST.root && ST.root.offsetParent !== null) render(); },
   reset() { Object.assign(ST, { tables: [], pack: null, packTried: false, model: null, dirty: true, marks: {}, loaded: false, root: null }); DEV_KEY = null; },
-  _core: { parseWhen, trimTable, giftsFrom, build, segment, series, anchorDay, launchDay, perkKind, ticketsFor, suggestAsk, kinds, tickets, nameKey },
+  _core: { parseWhen, trimTable, giftsFrom, build, segment, series, anchorDay, launchDay, perkKind, ticketsFor, suggestAsk, kinds, tickets, nameKey, ownerFor, activeStudents, thruText, giftTickets, short },
 };
 })();

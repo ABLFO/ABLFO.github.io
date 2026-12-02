@@ -2131,7 +2131,7 @@ async function bootDesk() {
   };
   for (const b of document.querySelectorAll(".desk-tab")) b.addEventListener("click", () => showTab(b.dataset.tab));
   if (window.TGAAnalysis) {
-    TGAAnalysis.mount($("anaView"), { live: () => (S.source === "file" && S.rows && S.rows.length ? { header: S.header, rows: S.rows, name: S.fileName } : null), toast });
+    TGAAnalysis.mount($("anaView"), { live: () => (S.source === "file" && S.rows && S.rows.length ? { header: S.header, rows: S.rows, name: S.fileName } : null), toast, loadRaffle: f => readFile(f) });
   } else $("anaView").textContent = "The analysis didn't load. Reload the page.";
   showTab(session.get("tab", "draw") === "analysis" ? "analysis" : "draw");
 

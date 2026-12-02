@@ -278,6 +278,14 @@ function build(tables, live) {
   }
   const byGift = new Map(); for (const p of people.values()) for (const g of p.gifts) byGift.set(g, p);
   for (const r of review) { r.a = byGift.get(r.ga); r.b = byGift.get(r.gb); }
+  // one email or phone under names that share nothing: often a gift paid for someone else
+  for (const p of people.values()) {
+    const main = new Set(nameKey(p.name).split(" ").filter(Boolean));
+    for (const n of p.names) {
+      const t = nameKey(n).split(" ").filter(Boolean);
+      if (main.size && t.length && !t.some(w => main.has(w))) { const ga = p.gifts.find(g => g.name === p.name), gb = p.gifts.find(g => g.name === n); review.push({ kind: "shared", a: p, b: p, ga, gb, why: "one email or phone under two different names; counted as one donor" }); }
+    }
+  }
   const list = [...people.values()];
   return { camps: order, campByKey: camps, people: list, gifts, studentFix: studentFix.notes, review: lookAlikes(list, review) };
 }
@@ -1028,7 +1036,7 @@ function viewData(M) {
   out.push(el("p", { class: "small muted", text: "Gifts are joined into one donor when they share an email or a phone number, or the same full name (titles like Mr. and Mrs. and \"and\" or \"&\" are ignored). Two people with the same name in different cities are kept apart. Student names typed differently across years are joined, and a \"Family\" label goes to the one student with that last name." }));
   const fix = M.studentFix || [];
   if (fix.length) out.push(el("h4", { text: "Student names joined" }), table(["As typed", "Counted as", "Why"], fix.map(f => el("tr", null, td(f.from), td(f.to), td(el("span", { class: "small", text: f.why }))))));
-  const rv = M.review || [], label = { merged: "Joined", apart: "Kept apart", maybe: "Maybe the same" };
+  const rv = M.review || [], label = { merged: "Joined", shared: "Joined, check", apart: "Kept apart", maybe: "Maybe the same" };
   const who = (p, g) => g ? [g.name, g.email || (g.phone ? fmtPhone(g) : ""), g.city].filter(Boolean).join(", ") : [p.name, p.email || (p.phone ? fmtPhone(p) : ""), p.city].filter(Boolean).join(", ");
   if (rv.length) {
     out.push(el("h4", { text: `Worth a look (${num(rv.length)})` }), el("p", { class: "small muted", text: "Close calls the rules made on their own. If one is wrong, tell Claude and the rule gets a fix." }));

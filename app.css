@@ -464,3 +464,39 @@ details summary { cursor: pointer; font-weight: 600; font-size: 14px; }
 .w-now .who.pending { color: var(--muted); font-size: clamp(20px, 3vw, 28px); font-weight: 700; }
 .confirm-row { display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: center; justify-content: space-between; }
 .confirmed-lab { color: var(--stage-gold); font-weight: 700; letter-spacing: .08em; text-transform: uppercase; font-size: 14px; }
+
+/* Desk tabs: Draw desk and Campaign analysis (organizer view only) */
+.desk-tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); overflow-x: auto; }
+.desk-tab { font: inherit; font-weight: 600; font-size: 15px; background: none; border: 0; border-bottom: 3px solid transparent; color: var(--muted); padding: 10px 14px; cursor: pointer; white-space: nowrap; }
+.desk-tab[aria-selected="true"] { color: var(--ink); border-bottom-color: var(--gold); }
+#desk[data-tab="analysis"] > section:not(#anaView), #desk[data-tab="analysis"] > .sponsors { display: none; }
+#desk:not([data-tab="analysis"]) > #anaView { display: none; }
+.ana { display: grid; gap: 16px; min-width: 0; }
+.ana-tabs { display: flex; flex-wrap: wrap; gap: 6px; }
+.ana-tab { font: inherit; font-size: 14px; font-weight: 600; padding: 7px 12px; border-radius: 999px; border: 1px solid var(--line); background: var(--surface); color: var(--ink); cursor: pointer; }
+.ana-tab[aria-selected="true"] { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+.ana-body { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 20px; display: grid; gap: 14px; min-width: 0; }
+.ana-body h3 { font-size: 16px; font-weight: 700; margin: 6px 0 0; }
+.ana-body p { margin: 0; }
+.ana-body select, .ana-body input[type="search"] { font: inherit; font-size: 14px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: var(--ink); max-width: 100%; }
+.ana-pick select { max-width: 240px; }
+.ana-segs { display: flex; flex-wrap: wrap; gap: 6px; }
+.ana-insights { display: grid; gap: 8px; }
+.ana-insights .notice { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; justify-content: space-between; }
+.ana-chart-wrap { display: grid; gap: 6px; }
+.ana-chart { width: 100%; height: auto; display: block; background: var(--sunk); border-radius: 8px; }
+.ana-chart .grid { stroke: var(--line); stroke-width: 1; }
+.ana-chart .zero { stroke: var(--gold); stroke-dasharray: 4 4; }
+.ana-chart .tick { fill: var(--muted); font-size: 11px; font-family: var(--f-body); }
+.ana-chart .line { fill: none; stroke-width: 2.5; stroke-linejoin: round; }
+.ana-chart .line.cur { stroke: var(--accent); }
+.ana-chart .line.prev { stroke: var(--gold); stroke-dasharray: 6 4; }
+.ana-chart .dot { fill: var(--accent); }
+.ana-legend { gap: 16px; }
+.ana-legend .sw { display: inline-block; width: 18px; height: 3px; vertical-align: middle; margin-right: 6px; border-radius: 2px; }
+.ana-legend .sw.cur { background: var(--accent); }
+.ana-legend .sw.prev { background: var(--gold); }
+.ana-tall { max-height: 70vh; overflow: auto; }
+.ana-reach { display: grid; gap: 2px; font-size: 13px; word-break: break-word; }
+.ana-reach a { color: var(--accent); }
+.ana .check { display: inline-flex; gap: 6px; align-items: center; font-size: 13.5px; }

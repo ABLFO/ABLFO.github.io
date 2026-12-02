@@ -408,6 +408,12 @@ const DESK_HTML = `
     <div class="row" id="modeChips"></div>
   </header>
 
+  <nav class="desk-tabs" role="tablist" aria-label="Desk sections">
+    <button type="button" role="tab" class="desk-tab" data-tab="draw" aria-selected="true">Draw desk</button>
+    <button type="button" role="tab" class="desk-tab" data-tab="analysis" aria-selected="false">Campaign analysis</button>
+  </nav>
+  <section id="anaView" class="ana" aria-label="Campaign analysis"></section>
+
   <section aria-labelledby="nightsH" style="display:grid;gap:12px">
     <div class="step-head">
       <h2 id="nightsH">8 Nights · 8 Winners</h2>
@@ -1022,7 +1028,7 @@ function loadTable(aoa, name, source, keepSelected) {
   if (!keepSelected) S.selected = null;
   $("mapDetails").open = false;
   stashDesk();
-  return refresh();
+  return refresh().then(v => { window.TGAAnalysis && TGAAnalysis.liveChanged(); return v; });
 }
 async function readFile(file) {
   if (!window.XLSX) { toast("The spreadsheet reader didn't load. Check the connection and reload the page."); return; }
@@ -2102,7 +2108,7 @@ async function bootDesk() {
     toast(r.ok ? "Live screen cleared. Viewers see the schedule and winners." : publishError(r.code));
   });
   $("viewLive").addEventListener("click", () => { MEM.mode = null; session.del("mode"); clearHash(); boot(); });
-  $("signOut").addEventListener("click", () => { SIGNER = null; MEM.mode = null; session.del("key"); session.del("mode"); session.del("desk"); clearHash(); boot(); });
+  $("signOut").addEventListener("click", () => { window.TGAAnalysis && TGAAnalysis.reset(); SIGNER = null; MEM.mode = null; session.del("key"); session.del("mode"); session.del("desk"); clearHash(); boot(); });
   document.addEventListener("keydown", e => { if (e.key === "Escape" && !$("stage").hidden) closeStage(); });
 
   // Bring back the file and settings from before the page reloaded
@@ -2116,6 +2122,18 @@ async function bootDesk() {
     Object.assign(S.flags, session.get("sampleFlags", {}));
     await loadTable(sampleData(), "", "sample");
   }
+
+  // Campaign analysis tab, behind the same sign-in
+  const showTab = t => {
+    $("desk").dataset.tab = t; session.set("tab", t);
+    for (const b of document.querySelectorAll(".desk-tab")) b.setAttribute("aria-selected", String(b.dataset.tab === t));
+    if (t === "analysis" && window.TGAAnalysis) TGAAnalysis.shown();
+  };
+  for (const b of document.querySelectorAll(".desk-tab")) b.addEventListener("click", () => showTab(b.dataset.tab));
+  if (window.TGAAnalysis) {
+    TGAAnalysis.mount($("anaView"), { live: () => (S.source === "file" && S.rows && S.rows.length ? { header: S.header, rows: S.rows, name: S.fileName } : null), toast });
+  } else $("anaView").textContent = "The analysis didn't load. Reload the page.";
+  showTab(session.get("tab", "draw") === "analysis" ? "analysis" : "draw");
 
 }
 function publishError(code) {

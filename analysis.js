@@ -1,0 +1,831 @@
+(() => {
+"use strict";
+
+/* ===================================================================
+   Campaign analysis: a tab on the organizer desk, after the password.
+   It reads CauseMatch exports (any campaign, any year) and the raffle
+   file loaded on the Draw desk, then answers the questions that come
+   up during a campaign: how are we doing against last year, who hasn't
+   given yet and how to reach them, which packages sell, which students
+   have people left to ask.
+   Donor data never leaves this browser. Files are kept on this device
+   encrypted with a key that only opens after the organizer password,
+   and an optional data pack (data/analysis.pack) is encrypted to the
+   organizer key the same way. Nothing here sends a message to anyone:
+   email and phone links open your own mail and phone apps.
+   =================================================================== */
+
+/* ---------- Small helpers ---------- */
+const $ = id => document.getElementById(id);
+function el(tag, attrs, ...kids) {
+  const e = document.createElement(tag);
+  if (attrs) for (const [k, v] of Object.entries(attrs)) {
+    if (v == null || v === false) continue;
+    if (k === "class") e.className = v; else if (k === "text") e.textContent = v;
+    else if (k.startsWith("on")) e.addEventListener(k.slice(2), v); else e.setAttribute(k, v === true ? "" : v);
+  }
+  for (const k of kids.flat()) if (k != null && k !== false && k !== "") e.append(k instanceof Node ? k : document.createTextNode(String(k)));
+  return e;
+}
+const svgEl = (tag, attrs, ...kids) => {
+  const e = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [k, v] of Object.entries(attrs || {})) if (v != null) e.setAttribute(k, v);
+  for (const k of kids.flat()) if (k != null) e.append(k instanceof Node ? k : document.createTextNode(String(k)));
+  return e;
+};
+const clean = s => String(s ?? "").replace(/\s+/g, " ").trim().replace(/^'(?=\S)/, "");
+const toNum = v => { if (typeof v === "number") return isFinite(v) ? v : 0; const n = parseFloat(clean(v).replace(/[^0-9.\-]/g, "")); return isFinite(n) ? n : 0; };
+const money = n => (n < 0 ? "-$" : "$") + Math.round(Math.abs(n)).toLocaleString("en-US");
+const num = n => Math.round(n).toLocaleString("en-US");
+const pct = (a, b) => b ? Math.round(100 * a / b) + "%" : "–";
+const median = a => { if (!a.length) return 0; const s = [...a].sort((x, y) => x - y), m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
+const sum = (a, f = x => x) => a.reduce((s, x) => s + f(x), 0);
+const enc = s => new TextEncoder().encode(s);
+const b64 = buf => { let s = ""; const u = new Uint8Array(buf); for (let i = 0; i < u.length; i += 32768) s += String.fromCharCode.apply(null, u.subarray(i, i + 32768)); return btoa(s); };
+const unb64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+const DAY = 864e5;
+const dayNum = d => Math.round(Date.UTC(+d.slice(0, 4), +d.slice(5, 7) - 1, +d.slice(8, 10)) / DAY);
+const dayStr = n => new Date(n * DAY).toISOString().slice(0, 10);
+const shortDay = d => d ? new Date(d + "T12:00:00Z").toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" }) : "";
+const csvCell = v => { const s = String(v ?? ""); return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
+
+/* ---------- Dates: everything is shown on Houston time ---------- */
+let CHI_FMT = null;
+function chicago(ms) {
+  CHI_FMT = CHI_FMT || new Intl.DateTimeFormat("en-US", { timeZone: "America/Chicago", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", hourCycle: "h23" });
+  const p = Object.fromEntries(CHI_FMT.formatToParts(new Date(ms)).map(x => [x.type, x.value]));
+  return { day: `${p.year}-${p.month}-${p.day}`, hour: +p.hour % 24 };
+}
+function chicagoOffset(Y, M, D) { // hours behind UTC on that day (6 in winter, 5 in summer)
+  const noonUtc = Date.UTC(Y, M - 1, D, 18);
+  return 18 - chicago(noonUtc).hour;
+}
+function wall(Y, M, D, h, m, off) { // a Houston wall-clock time
+  const o = off != null ? off : chicagoOffset(Y, M, D);
+  return { t: Date.UTC(Y, M - 1, D, h, m) + o * 3600e3, day: `${Y}-${String(M).padStart(2, "0")}-${String(D).padStart(2, "0")}`, hour: h };
+}
+function parseWhen(v, hdr) {
+  if (v === "" || v == null) return null;
+  hdr = String(hdr || "").toUpperCase();
+  const gmt = hdr.match(/GMT\s*([+-]\d+)/), off = gmt ? -Number(gmt[1]) : null;
+  if (typeof v === "number" && v > 20000 && v < 80000) { // Excel serial, Houston wall time
+    const d = new Date(Math.round((v - 25569) * DAY));
+    return wall(d.getUTCFullYear(), d.getUTCMonth() + 1, d.getUTCDate(), d.getUTCHours(), d.getUTCMinutes(), off);
+  }
+  const s = clean(v);
+  if (/^\d{4}-\d\d-\d\dT/.test(s)) { const t = Date.parse(s); if (isNaN(t)) return null; return { t, ...chicago(t) }; }
+  if (/^\d{5}(\.\d+)?$/.test(s)) return parseWhen(Number(s), hdr);
+  const m = s.match(/^(\d{1,2})[\/.-](\d{1,2})[\/.-](\d{2,4})(?:[ T,]+(\d{1,2}):(\d{2}))?/);
+  if (!m) { const t = Date.parse(s); return isNaN(t) ? null : { t, ...chicago(t) }; }
+  let [a, b] = [+m[1], +m[2]]; const Y = +m[3] < 100 ? 2000 + +m[3] : +m[3];
+  const dayFirst = /\(DD[\/.-]/.test(hdr) || a > 12;
+  const M = dayFirst ? b : a, D = dayFirst ? a : b, h = +(m[4] || 0), mi = +(m[5] || 0);
+  if (M < 1 || M > 12 || D < 1 || D > 31) return null;
+  if (/UTC/.test(hdr)) { const t = Date.UTC(Y, M - 1, D, h, mi); return { t, ...chicago(t) }; }
+  return wall(Y, M, D, h, mi, off);
+}
+
+/* ---------- Reading CauseMatch exports ---------- */
+const COLS = {
+  first: /^FIRST NAME$/, last: /^LAST NAME$/, name: /^(FULL NAME|NAME|MAPPED NAME)$/, email: /^E-?MAIL( ADDRESS)?$/, campaign: /^CAMPAIGN( NAME)?$/,
+  amtM: /^DONATION AMOUNT IN (USD|DEFAULT CURRENCY)$|^AMOUNT$/, amt: /^DONATION AMOUNT IN (USD|DEFAULT CURRENCY) WITHOUT MULTIPLIER$/,
+  date: /^DATE \((MM|DD)\/(DD|MM)\/YYYY HH:MM\)/, day: /^DATE \((MM|DD)\/(DD|MM)\/YYYY\)/,
+  prefix: /^PREFIX$/, phone: /^PHONE( NUMBER)?$/, address: /^ADDRESS$/, city: /^CITY$/, state: /^STATE CODE$|^STATE$/, zip: /^ZIP( CODE)?$/,
+  txn: /^TXN ID$/, payType: /^PAYMENT TYPE$/, method: /^PAYMENT METHOD$/, privacy: /^PRIVACY$/, tip: /^TIP IN LOCAL CURRENCY$/,
+  status: /^PAYMENT STATUS$/, refunded: /^REFUNDED AMOUNT$/, student: /^STUDENT NAME$/, soldBy: /^SOLD BY( NAME)?$/, amb: /^AMBASSADORS? NAME$/,
+  team: /^TEAMS? NAME$|^COMMUNITIES NAME$/, perk: /^PERK TITLE$/, perkAmt: /^PERK AMOUNT$/, perkQty: /^PERK QUANTITY$/, rescued: /^RESCUED DONATION$/,
+  dtype: /^DONATION TYPE$/, display: /^DISPLAY NAME$/, notes: /^NOTES$/, dedication: /^DEDICATION( NAME)?$/, summary: /^SUMMARY$/,
+};
+const up = h => clean(h).toUpperCase();
+function detect(header) {
+  const H = header.map(up), m = {};
+  for (const [k, re] of Object.entries(COLS)) {
+    let i = H.findIndex(h => re.test(h));
+    if (k === "state") { const c = H.indexOf("STATE CODE"); if (c >= 0) i = c; }
+    if (i >= 0) m[k] = i;
+  }
+  return m;
+}
+function headerRow(aoa) {
+  for (let r = 0; r < Math.min(aoa.length, 15); r++) {
+    const H = aoa[r].map(up);
+    if (H.includes("CAMPAIGN") && (H.includes("EMAIL") || H.includes("FIRST NAME"))) return r;
+  }
+  return -1;
+}
+// keep only the columns this page uses, so saved copies stay small
+function trimTable(aoa, name) {
+  const h = headerRow(aoa); if (h < 0) return null;
+  const header = aoa[h].map(clean), m = detect(header);
+  if (m.campaign == null || (m.amt == null && m.amtM == null)) return null;
+  const keep = [...new Set(Object.values(m))].sort((a, b) => a - b);
+  const rows = [];
+  for (const r of aoa.slice(h + 1)) {
+    if (!clean(r[m.campaign])) continue;
+    rows.push(keep.map(i => { const v = r[i]; return typeof v === "number" ? v : clean(v); }));
+  }
+  return rows.length ? { name, header: keep.map(i => header[i]), rows } : null;
+}
+
+const BAD_STATUS = /refund|fail|cancel|declin|void|chargeback|reject|revers|dispute|error|unpaid|pending/i;
+const PLACEHOLDER_EMAIL = /causematch\.com$|^offline|noemail|no-?email|none@|example\.(com|org)$|^test@/i;
+function campInfo(name, year) {
+  const raffle = /raffle|chanuk|hanuk|illumin/i.test(name);
+  const y = +((name.match(/20\d\d/) || [])[0] || year || 0);
+  return { key: name, kind: raffle ? "raffle" : "campaign", year: y, label: (raffle ? "Raffle " : "Spring campaign ") + (y || "") };
+}
+function splitList(v) { const s = clean(v); return s ? s.split(",").map(x => clean(x)) : []; }
+function perksOf(title, amt, qty) {
+  const t = splitList(title), a = splitList(amt), q = splitList(qty);
+  return t.filter(Boolean).map((title, i) => ({ title, price: toNum(a[i]), qty: Math.max(1, toNum(q[i]) || 1) }));
+}
+function giftsFrom(table, src) {
+  const m = detect(table.header), out = [];
+  const get = (r, k) => m[k] != null ? r[m[k]] : "";
+  const dateHdr = m.date != null ? table.header[m.date] : m.day != null ? table.header[m.day] : "";
+  for (const r of table.rows) {
+    const camp = clean(get(r, "campaign")); if (!camp) continue;
+    const status = clean(get(r, "status"));
+    if (status && BAD_STATUS.test(status)) continue;
+    let amt = toNum(m.amt != null ? get(r, "amt") : get(r, "amtM"));
+    const matched = toNum(m.amtM != null ? get(r, "amtM") : get(r, "amt"));
+    const refunded = toNum(get(r, "refunded"));
+    if (refunded) amt -= refunded;
+    let first = clean(get(r, "first")), last = clean(get(r, "last"));
+    if (!first && !last) { const n = clean(get(r, "name")); const p = n.split(" "); last = p.length > 1 ? p.pop() : ""; first = p.join(" "); }
+    const name = clean(`${first} ${last}`);
+    if (amt <= 0) continue;
+    if (/\btest\b/i.test(name) && amt <= 10) continue;
+    const when = parseWhen(m.date != null ? get(r, "date") : get(r, "day"), dateHdr);
+    let email = clean(get(r, "email")).toLowerCase(); if (!/@/.test(email) || PLACEHOLDER_EMAIL.test(email)) email = "";
+    const pre = clean(get(r, "prefix")).replace(/[^\d+]/g, ""), ph = clean(get(r, "phone")).replace(/\D/g, "");
+    const student = cleanStudent(get(r, "student") || get(r, "soldBy") || get(r, "amb"));
+    out.push({
+      camp, src, t: when ? when.t : null, day: when ? when.day : null, hour: when ? when.hour : null,
+      amt, matched: Math.max(matched, amt), tip: toNum(get(r, "tip")),
+      first, last, name, email, phone: ph ? (pre && pre !== "+1" && pre !== "1" ? pre + " " : "") + ph : "", us: !pre || pre === "+1" || pre === "1",
+      city: clean(get(r, "city")), state: clean(get(r, "state")),
+      student, team: clean(get(r, "team")),
+      perks: perksOf(get(r, "perk"), get(r, "perkAmt"), get(r, "perkQty")),
+      offline: /offline|import|check|cash/i.test(clean(get(r, "payType")) + " " + clean(get(r, "dtype"))),
+      dtype: clean(get(r, "dtype")), private: /^(true|yes|1|anonymous)$/i.test(clean(get(r, "privacy"))),
+      rescued: /^(true|yes|1)$/i.test(clean(get(r, "rescued"))), summary: /^(true|yes|1)$/i.test(clean(get(r, "summary"))),
+      txn: clean(get(r, "txn")),
+    });
+  }
+  return out;
+}
+function cleanStudent(s) {
+  s = clean(s);
+  if (!s || /^(no ambassador|general|none|n\/a|tga|tga general)$/i.test(s)) return "";
+  return s;
+}
+const studentKey = s => s.toLowerCase().replace(/\b[a-z]\.\s*/g, "").replace(/[^a-z ]/g, " ").replace(/\s+/g, " ").trim();
+const TITLES = new Set(["mr", "mrs", "ms", "miss", "dr", "rabbi", "rebbetzin", "rav", "reb", "family", "the", "and", "r", "rebbitzen"]);
+function nameKey(n) {
+  const t = n.toLowerCase().replace(/&/g, " and ").replace(/[^a-z ]/g, " ").split(/\s+/).filter(w => w && !TITLES.has(w));
+  if (t.length < 2 || /anonym|no name|unknown/.test(n.toLowerCase())) return "";
+  return t.join(" ");
+}
+
+/* ---------- 2026 raffle: tickets per prize ---------- */
+const PRIZES = { 1: "Summer On Us", 2: "Crowning Glory", 3: "Siyum Hashas", 4: "Getaway for 2", 5: "Grill Master", 6: "Shopping Spree", 7: "Library of Your Dreams", 8: "Night Out" };
+const DRAWS = [ // night -> prize, draw date (Houston)
+  { n: 1, prize: 8, day: "2026-12-05" }, { n: 2, prize: 7, day: "2026-12-05" }, { n: 3, prize: 6, day: "2026-12-07" }, { n: 4, prize: 5, day: "2026-12-08" },
+  { n: 5, prize: 4, day: "2026-12-09" }, { n: 6, prize: 3, day: "2026-12-10" }, { n: 7, prize: 2, day: "2026-12-11" }, { n: 8, prize: 1, day: "2026-12-12" },
+];
+const FIRST_NIGHT = { 2022: "2022-12-18", 2023: "2023-12-07", 2024: "2024-12-25", 2025: "2025-12-14", 2026: "2026-12-04", 2027: "2027-12-24", 2028: "2028-12-12" };
+function ticketsFor(title) { // { prizeNo: tickets } for one unit of a 2026 perk
+  const t = title.toLowerCase(), all = {}, put = (list, k) => list.forEach(p => all[p] = k);
+  const n = (t.match(/^(\d+)\s+tickets?\s+in\s+each/) || [])[1];
+  if (n && /gold/.test(t)) put([1, 2, 3, 4], +n); else if (n && /silver/.test(t)) put([5, 6, 7, 8], +n); else if (n) put([1, 2, 3, 4, 5, 6, 7, 8], +n);
+  else { for (const [p, name] of Object.entries(PRIZES)) if (t.startsWith(name.toLowerCase())) all[p] = 1; }
+  return all;
+}
+// a perk's kind, the same way across years so 2025 and 2026 line up
+function perkKind(p) {
+  const t = p.title.toLowerCase();
+  const n = (t.match(/(\d+)\s*(tickets?)?\s*in\s*each/) || [])[1];
+  if (/gold/.test(t) && /(pkg|package|each)/.test(t)) return "Gold package";
+  if (/silver/.test(t) && /(pkg|package|each)/.test(t)) return "Silver package";
+  if (n && +n >= 2) return `${n} in each (every prize)`;
+  if (n || /1 in each|in each package/.test(t)) return "1 in each (every prize)";
+  if (p.price >= 45) return "Single prize, $50 tier";
+  if (p.price > 0) return "Single prize, $36 tier";
+  return "Other";
+}
+const KIND_ORDER = ["10 in each (every prize)", "5 in each (every prize)", "2 in each (every prize)", "1 in each (every prize)", "Gold package", "Silver package", "Single prize, $50 tier", "Single prize, $36 tier", "Other", "No prize picked"];
+
+/* ---------- Building the picture ---------- */
+function build(tables, live) {
+  // the newest file for each campaign wins, so refunds and late gifts follow the latest export
+  const byCamp = new Map();
+  const all = [...tables.map(t => ({ ...t, live: false })), ...(live ? [{ ...live, live: true }] : [])];
+  all.forEach((t, i) => {
+    const gifts = giftsFrom(t, i);
+    const per = new Map();
+    for (const g of gifts) { if (!per.has(g.camp)) per.set(g.camp, []); per.get(g.camp).push(g); }
+    for (const [camp, list] of per) {
+      const dated = list.some(g => g.day), lastT = Math.max(0, ...list.map(g => g.t || 0));
+      const score = [dated ? 1 : 0, t.live ? 1 : 0, lastT, list.length];
+      const cur = byCamp.get(camp);
+      const better = !cur || score.some((v, j) => v !== cur.score[j] && (score.findIndex((x, k) => x !== cur.score[k]) === j) && v > cur.score[j]);
+      if (better) byCamp.set(camp, { score, list, src: t.name, live: t.live });
+    }
+  });
+  const gifts = [...byCamp.values()].flatMap(x => x.list);
+  // campaigns
+  const camps = new Map();
+  for (const [key, x] of byCamp) {
+    const days = x.list.map(g => g.day).filter(Boolean).sort();
+    const info = campInfo(key, days.length ? +days[0].slice(0, 4) : 0);
+    camps.set(key, { ...info, gifts: x.list, src: x.src, live: x.live, first: days[0] || null, last: days[days.length - 1] || null, summary: !days.length });
+  }
+  const order = [...camps.values()].sort((a, b) => a.year - b.year || (a.kind === b.kind ? 0 : a.kind === "campaign" ? -1 : 1) || String(a.first).localeCompare(String(b.first)));
+  order.forEach((c, i) => c.i = i);
+  // people: the same email, or the same full name, is the same household
+  const parent = new Map(), find = k => { while (parent.get(k) !== k) { parent.set(k, parent.get(parent.get(k))); k = parent.get(k); } return k; };
+  const add = k => { if (!parent.has(k)) parent.set(k, k); }, union = (a, b) => { add(a); add(b); const ra = find(a), rb = find(b); if (ra !== rb) parent.set(rb, ra); };
+  gifts.forEach((g, i) => {
+    const keys = [g.email && "e:" + g.email, nameKey(g.name) && "n:" + nameKey(g.name)].filter(Boolean);
+    if (!keys.length) keys.push("g:" + i);
+    keys.forEach(add); for (let k = 1; k < keys.length; k++) union(keys[0], keys[k]);
+    g._k = keys[0];
+  });
+  const people = new Map();
+  for (const g of gifts) {
+    const id = find(g._k);
+    let p = people.get(id);
+    if (!p) people.set(id, p = { id, gifts: [], by: new Map() });
+    p.gifts.push(g);
+    const c = camps.get(g.camp), b = p.by.get(c) || { amt: 0, n: 0, perks: [], students: [], last: null };
+    b.amt += g.amt; b.n++; b.perks.push(...g.perks); if (g.student) b.students.push(g.student); if (g.day && (!b.last || g.day > b.last)) b.last = g.day;
+    p.by.set(c, b);
+  }
+  for (const p of people.values()) {
+    const gs = [...p.gifts].sort((a, b) => (camps.get(a.camp).i - camps.get(b.camp).i) || ((a.t || 0) - (b.t || 0)));
+    const latest = k => { for (let i = gs.length - 1; i >= 0; i--) if (gs[i][k]) return gs[i]; return null; };
+    const n = latest("name"); p.name = n ? n.name : "(no name)"; p.first = n ? n.first : "";
+    p.email = latest("email")?.email || "";
+    const ph = latest("phone"); p.phone = ph ? ph.phone : ""; p.us = ph ? ph.us : true;
+    const loc = latest("city"); p.city = loc ? [loc.city, loc.state].filter(Boolean).join(", ") : "";
+    p.students = [...new Set(gs.filter(g => g.student).reverse().map(g => g.student))];
+    p.total = sum(gs, g => g.amt);
+    p.firstCamp = camps.get(gs[0].camp); p.lastCamp = camps.get(gs[gs.length - 1].camp);
+    p.private = gs.some(g => g.private);
+  }
+  return { camps: order, campByKey: camps, people: [...people.values()], gifts };
+}
+
+function anchorDay(c) {
+  if (c.kind === "raffle" && FIRST_NIGHT[c.year]) return FIRST_NIGHT[c.year];
+  const per = new Map(); for (const g of c.gifts) if (g.day) per.set(g.day, (per.get(g.day) || 0) + g.amt);
+  let best = null, v = -1; for (const [d, a] of per) if (a > v) { v = a; best = d; }
+  return best;
+}
+function launchDay(c) { // first day with three gifts or more
+  const per = new Map(); for (const g of c.gifts) if (g.day) per.set(g.day, (per.get(g.day) || 0) + 1);
+  return [...per.keys()].sort().find(d => per.get(d) >= 3) || c.first;
+}
+function series(c, anchor) { // cumulative $ by day, offset from the anchor day
+  const a = dayNum(anchor), per = new Map();
+  for (const g of c.gifts) if (g.day) { const k = dayNum(g.day) - a; per.set(k, (per.get(k) || 0) + g.amt); }
+  const ks = [...per.keys()].sort((x, y) => x - y); if (!ks.length) return { pts: [], at: () => 0, total: 0 };
+  let cum = 0; const pts = [];
+  for (let k = ks[0]; k <= ks[ks.length - 1]; k++) { cum += per.get(k) || 0; pts.push({ k, cum, day: per.get(k) || 0 }); }
+  const at = k => { let v = 0; for (const p of pts) { if (p.k <= k) v = p.cum; else break; } return v; };
+  return { pts, at, total: cum, from: ks[0], to: ks[ks.length - 1] };
+}
+function todayHouston() { return chicago(Date.now()).day; }
+
+const LADDER = [[500, "10 in each", "$500"], [360, "5 in each", "$360"], [250, "2 in each", "$250"], [180, "1 in each", "$180"], [150, "Gold package", "$150"], [100, "Silver package", "$100"], [50, "a Gold prize", "$50"], [36, "a Silver prize", "$36"]];
+const rung = r => `${r[1]} (${r[2]})`;
+function suggestAsk(prevAmt, curAmt, seg) {
+  if (seg === "upgrade") return `Match last time, ${money(prevAmt)}`;
+  if (curAmt) { // already in: the next package up from what they have
+    const next = [...LADDER].reverse().find(([p]) => p > curAmt && p >= 100);
+    return next ? `Top up to ${rung(next)}` : "Thank them";
+  }
+  const i = LADDER.findIndex(([p]) => prevAmt >= p);
+  if (i < 0) return rung(LADDER[LADDER.length - 1]);
+  const up = i > 0 && prevAmt >= LADDER[i][0] * 1.15 ? LADDER[i - 1] : null;
+  return up ? `${rung(LADDER[i])} or ${rung(up)}` : rung(LADDER[i]);
+}
+
+/* ---------- Device copy, encrypted with a key that opens only after sign-in ---------- */
+function signingKeyBytes() { try { const v = sessionStorage.getItem("tga-raffle:key"); return v ? unb64(JSON.parse(v)) : null; } catch { return null; } }
+let DEV_KEY = null;
+async function deviceKey() {
+  if (DEV_KEY) return DEV_KEY;
+  const raw = signingKeyBytes(); if (!raw) throw new Error("locked");
+  const base = await crypto.subtle.importKey("raw", raw, "HKDF", false, ["deriveKey"]);
+  return DEV_KEY = await crypto.subtle.deriveKey({ name: "HKDF", hash: "SHA-256", salt: enc("tga-analysis"), info: enc("device-copy-v1") }, base, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+}
+async function gzip(text) {
+  if (!window.CompressionStream) return { z: false, data: enc(text) };
+  return { z: true, data: new Uint8Array(await new Response(new Blob([text]).stream().pipeThrough(new CompressionStream("gzip"))).arrayBuffer()) };
+}
+async function gunzip(bytes, z) {
+  if (!z) return new TextDecoder().decode(bytes);
+  return new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"))).text();
+}
+async function seal(obj) {
+  const { z, data } = await gzip(JSON.stringify(obj)), iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, await deviceKey(), data);
+  return { v: 1, z, iv: b64(iv), ct: b64(ct) };
+}
+async function unseal(box) {
+  const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv: unb64(box.iv) }, await deviceKey(), unb64(box.ct));
+  return JSON.parse(await gunzip(new Uint8Array(plain), box.z));
+}
+function idb() {
+  return new Promise((res, rej) => { const r = indexedDB.open("tga-analysis", 1); r.onupgradeneeded = () => r.result.createObjectStore("kv"); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+}
+async function idbGet(k) { try { const db = await idb(); return await new Promise((res, rej) => { const q = db.transaction("kv").objectStore("kv").get(k); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); }); } catch { return null; } }
+async function idbSet(k, v) { try { const db = await idb(); return await new Promise((res, rej) => { const tx = db.transaction("kv", "readwrite"); v === undefined ? tx.objectStore("kv").delete(k) : tx.objectStore("kv").put(v, k); tx.oncomplete = () => res(true); tx.onerror = () => rej(tx.error); }); } catch { return false; } }
+
+// the data pack on the site, sealed to the organizer key (see scripts/pack-analysis.mjs)
+async function openPack() {
+  let pack;
+  try { const r = await fetch("data/analysis.pack?ts=" + Date.now(), { cache: "no-store" }); if (!r.ok) return null; pack = await r.json(); } catch { return null; }
+  const raw = signingKeyBytes(); if (!raw || !pack || !pack.epk) return null;
+  try {
+    const priv = await crypto.subtle.importKey("pkcs8", raw, { name: "ECDH", namedCurve: "P-256" }, false, ["deriveBits"]);
+    const epk = await crypto.subtle.importKey("jwk", pack.epk, { name: "ECDH", namedCurve: "P-256" }, false, []);
+    const bits = await crypto.subtle.deriveBits({ name: "ECDH", public: epk }, priv, 256);
+    const hk = await crypto.subtle.importKey("raw", bits, "HKDF", false, ["deriveKey"]);
+    const aes = await crypto.subtle.deriveKey({ name: "HKDF", hash: "SHA-256", salt: unb64(pack.salt), info: enc("tga-analysis-pack-v1") }, hk, { name: "AES-GCM", length: 256 }, false, ["decrypt"]);
+    const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv: unb64(pack.iv) }, aes, unb64(pack.ct));
+    const data = JSON.parse(await gunzip(new Uint8Array(plain), pack.z !== false));
+    return { built: pack.built || data.built || "", tables: data.tables || [] };
+  } catch { return null; }
+}
+
+/* ---------- State ---------- */
+const ST = {
+  ctx: null, root: null, tab: "today", tables: [], pack: null, packTried: false, model: null, dirty: true,
+  marks: {}, cmp: null, cur: null, align: "night",
+  contact: { seg: "lastRaffle", q: "", student: "", need: "any", hideDone: true, show: 150, sort: "score" },
+  loaded: false,
+};
+function liveTable() {
+  const L = ST.ctx && ST.ctx.live && ST.ctx.live();
+  if (!L || !L.rows || !L.rows.length) return null;
+  const t = trimTable([L.header, ...L.rows], "Draw desk: " + (L.name || "raffle file"));
+  return t;
+}
+function model() {
+  if (ST.model && !ST.dirty) return ST.model;
+  const tables = [...(ST.pack ? ST.pack.tables.map(t => ({ ...t, name: "Site data pack: " + t.name })) : []), ...ST.tables];
+  ST.model = build(tables, liveTable()); ST.dirty = false;
+  const M = ST.model, raffles = M.camps.filter(c => c.kind === "raffle" && !c.summary);
+  if (!ST.cur || !M.campByKey.has(ST.cur)) ST.cur = (raffles[raffles.length - 1] || M.camps[M.camps.length - 1] || {}).key || null;
+  const cur = M.campByKey.get(ST.cur);
+  if (!ST.cmp || !M.campByKey.has(ST.cmp) || ST.cmp === ST.cur) {
+    const same = M.camps.filter(c => cur && c.kind === cur.kind && c.i < cur.i && !c.summary);
+    ST.cmp = (same[same.length - 1] || M.camps.filter(c => cur && c.i < cur.i).pop() || {}).key || null;
+  }
+  return M;
+}
+async function saveTables() {
+  try { await idbSet("tables", await seal(ST.tables)); return true; } catch { return false; }
+}
+async function saveMarks() { try { await idbSet("marks", await seal(ST.marks)); } catch {} }
+async function loadDevice() {
+  try { const t = await idbGet("tables"); if (t) ST.tables = await unseal(t); } catch { ST.tables = []; }
+  try { const m = await idbGet("marks"); if (m) ST.marks = await unseal(m); } catch { ST.marks = {}; }
+}
+
+/* ---------- Reading files the organizer drops in ---------- */
+async function readFiles(files) {
+  if (!window.XLSX) { toast("The spreadsheet reader didn't load. Check the connection and reload the page."); return; }
+  let added = 0, skipped = [];
+  for (const f of files) {
+    try {
+      const wb = XLSX.read(await f.arrayBuffer(), { type: "array", raw: true, cellDates: false });
+      let got = 0;
+      for (const sn of wb.SheetNames) {
+        const aoa = XLSX.utils.sheet_to_json(wb.Sheets[sn], { header: 1, defval: "", raw: true, blankrows: false });
+        const t = trimTable(aoa, wb.SheetNames.length > 1 ? `${f.name} (${sn})` : f.name);
+        if (t) { t.id = `${f.name}|${sn}|${f.size}`; t.added = new Date().toISOString(); ST.tables = ST.tables.filter(x => x.id !== t.id); ST.tables.push(t); got++; }
+      }
+      if (got) added += got; else skipped.push(f.name);
+    } catch { skipped.push(f.name); }
+  }
+  ST.dirty = true;
+  const saved = added ? await saveTables() : true;
+  toast(added ? `Added ${added} ${added === 1 ? "sheet" : "sheets"} of donations${saved ? ", saved on this device" : " (couldn't save on this device; they stay until you sign out)"}.` + (skipped.length ? ` Skipped ${skipped.join(", ")}: no donation list found.` : "")
+    : `No donation list found in ${skipped.join(", ")}. Use a CauseMatch donations export (.csv or .xlsx).`);
+  render();
+}
+
+/* ---------- UI ---------- */
+const toast = msg => ST.ctx && ST.ctx.toast ? ST.ctx.toast(msg) : console.log(msg);
+const TABS = [["today", "How we're doing"], ["contact", "Who to contact"], ["prizes", "Prizes and packages"], ["students", "Students"], ["history", "All campaigns"], ["data", "Data"]];
+
+function shell() {
+  ST.root.replaceChildren(
+    el("div", { class: "step-head" },
+      el("div", { class: "lab" }, el("h2", { text: "Campaign analysis" })),
+      el("span", { class: "muted small", id: "anaWhat" })),
+    el("div", { class: "ana-tabs", role: "tablist", id: "anaTabs" }, TABS.map(([k, label]) =>
+      el("button", { type: "button", role: "tab", class: "ana-tab", "aria-selected": String(ST.tab === k), "data-k": k, text: label, onclick: () => { ST.tab = k; try { sessionStorage.setItem("tga-raffle:anaTab", k); } catch {} render(); } }))),
+    el("div", { id: "anaBody", class: "ana-body" }));
+}
+function picker() {
+  const M = model(), opts = c => el("option", { value: c.key, text: c.label + (c.summary ? " (totals only)" : "") });
+  const cur = el("select", { "aria-label": "Campaign to look at", onchange: e => { ST.cur = e.target.value; ST.cmp = null; ST.dirty = true; render(); } }, M.camps.map(opts));
+  const cmp = el("select", { "aria-label": "Compare with", onchange: e => { ST.cmp = e.target.value; render(); } }, M.camps.map(opts));
+  cur.value = ST.cur || ""; cmp.value = ST.cmp || "";
+  return el("div", { class: "row ana-pick" }, el("label", { class: "small muted", text: "Looking at" }), cur, el("label", { class: "small muted", text: "compared with" }), cmp);
+}
+function stat(value, label, cls) { return el("div", { class: "stat" + (cls ? " " + cls : "") }, el("b", { text: value }), el("span", { text: label })); }
+function table(headers, rows, opts = {}) {
+  return el("div", { class: "table-wrap scroll" + (opts.tall ? " ana-tall" : "") }, el("table", null,
+    el("thead", null, el("tr", null, headers.map(h => el("th", { class: /^[$#%]|^(Raised|Gifts|Donors|Avg|Median|Orders|Tickets|Share|Last|This|Came|New|Total|Left)/.test(h) ? "r" : null, text: h })))),
+    el("tbody", null, rows)));
+}
+const td = (v, r) => el("td", { class: r ? "r" : null }, v);
+
+function render() {
+  if (!ST.root || !ST.loaded) return;
+  if (!$("anaBody")) shell();
+  for (const b of ST.root.querySelectorAll(".ana-tab")) b.setAttribute("aria-selected", String(b.dataset.k === ST.tab));
+  const M = model(), body = $("anaBody");
+  const cur = M.campByKey.get(ST.cur);
+  $("anaWhat").textContent = M.gifts.length ? `${num(M.gifts.length)} gifts from ${num(M.people.length)} donors across ${M.camps.length} ${M.camps.length === 1 ? "campaign" : "campaigns"}` : "";
+  if (!M.gifts.length && ST.tab !== "data") { body.replaceChildren(empty()); return; }
+  const views = { today: viewToday, contact: viewContact, prizes: viewPrizes, students: viewStudents, history: viewHistory, data: viewData };
+  try { body.replaceChildren(...[].concat(views[ST.tab](M, cur))); }
+  catch (err) { console.error(err); body.replaceChildren(el("div", { class: "notice bad", text: "Something in this view didn't work with the loaded files. The other views still do. Tell Claude what you clicked." })); }
+}
+function empty() {
+  return el("div", { class: "notice", style: "display:grid;gap:8px" },
+    el("strong", { text: "No campaign data yet" }),
+    el("span", { text: "Load the raffle file on the Draw desk tab, and add past CauseMatch exports on the Data tab. Everything stays in this browser." }),
+    el("div", { class: "row" }, el("button", { class: "btn primary", type: "button", text: "Go to Data", onclick: () => { ST.tab = "data"; render(); } })));
+}
+
+/* ----- How we're doing ----- */
+function viewToday(M, cur) {
+  if (!cur) return empty();
+  const prev = M.campByKey.get(ST.cmp);
+  const out = [picker()];
+  if (cur.summary) { out.push(el("div", { class: "notice", text: "This campaign was loaded as totals per donor only, with no dates, so there's no day by day view. See All campaigns." })); return out; }
+  const anchorOf = c => ST.align === "launch" ? launchDay(c) : anchorDay(c);
+  const aC = anchorOf(cur), sC = series(cur, aC);
+  const today = todayHouston(), endK = Math.min(dayNum(today), dayNum(cur.last)) - dayNum(aC);
+  const ongoing = dayNum(today) - dayNum(cur.last) <= 3;
+  const people = new Set(M.people.filter(p => p.by.has(cur)).map(p => p.id));
+  const amts = cur.gifts.map(g => g.amt);
+  const raised = sum(amts);
+  let prevAt = null, sP = null, aP = null;
+  if (prev && !prev.summary) { aP = anchorOf(prev); sP = series(prev, aP); prevAt = sP.at(ongoing ? endK : sP.to); }
+  const lag = prevAt ? raised / prevAt - 1 : null;
+  const anchorWord = ST.align === "launch" ? "launch" : cur.kind === "raffle" ? "the first night of Chanukah" : "the biggest day";
+  out.push(el("div", { class: "row ana-align" },
+    el("span", { class: "small muted", text: "Line up the years by" }),
+    ...[["night", cur.kind === "raffle" ? "Chanukah's first night" : "the biggest day"], ["launch", "launch day"]].map(([k, l]) =>
+      el("button", { type: "button", class: "btn small" + (ST.align === k ? " primary" : ""), text: l, onclick: () => { ST.align = k; render(); } }))));
+  const returning = M.people.filter(p => people.has(p.id) && [...p.by.keys()].some(c => c.i < cur.i)).length;
+  const fromPrev = prev ? M.people.filter(p => people.has(p.id) && p.by.has(prev)).length : 0;
+  out.push(el("div", { class: "stats" },
+    stat(money(raised), `raised${cur.live ? " so far" : ""}`),
+    prevAt != null ? stat(money(prevAt), `${prev.label} at the same point`, lag < -0.05 ? "warn" : lag > 0.05 ? "new" : "") : null,
+    prev ? stat(money(sum(prev.gifts, g => g.amt)), `${prev.label}, final`) : null,
+    stat(num(cur.gifts.length), "gifts"),
+    stat(num(people.size), "donors"),
+    stat(money(raised / (cur.gifts.length || 1)), "average gift"),
+    stat(`${num(returning)} of ${num(people.size)}`, "gave to an earlier campaign"),
+    prev ? stat(num(fromPrev), `also gave to ${prev.label}`) : null));
+  if (prevAt && ongoing && sP.total > prevAt) {
+    const proj = raised * sP.total / prevAt;
+    out.push(el("p", { class: "small muted", text: `If the rest of ${cur.label} goes the way ${prev.label} did from this point, it ends near ${money(proj)}. Days are lined up by ${anchorWord}. This is a rough guide, not a forecast.` }));
+  }
+  out.push(insights(M, cur, prev));
+  out.push(el("h3", { text: "Money in, day by day" }), paceChart(sC, sP, cur, prev, aC, aP, ongoing ? endK : null));
+  // last 10 days side by side
+  const lastK = ongoing ? endK : sC.to, rows = [];
+  for (let k = Math.max(sC.from, lastK - 9); k <= lastK; k++) {
+    const c = sC.pts.find(p => p.k === k), p = sP && sP.pts.find(x => x.k === k);
+    rows.push(el("tr", null, td(shortDay(dayStr(dayNum(aC) + k)) + (k === 0 ? " ★" : "")), td(c ? money(c.day) : "$0", true), td(c ? money(c.cum) : money(sC.at(k)), true),
+      prev ? td(p ? money(p.day) : "$0", true) : null, prev ? td(money(sP.at(k)), true) : null, prev ? td(shortDay(dayStr(dayNum(aP) + k))) : null));
+  }
+  out.push(el("p", { class: "small muted", text: `★ marks ${anchorWord}.` }));
+  out.push(table(["Day", "That day", "Running total", ...(prev ? [`${prev.label} that day`, `${prev.label} running`, "Their date"] : [])], rows.reverse()));
+  // the newest gifts
+  const recent = [...cur.gifts].filter(g => g.t).sort((a, b) => b.t - a.t).slice(0, 12);
+  if (recent.length) {
+    out.push(el("h3", { text: "Newest gifts" }), table(["When", "Name", "Amount", "Picked", "Student"], recent.map(g => el("tr", null,
+      td(new Date(g.t).toLocaleString("en-US", { timeZone: "America/Chicago", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })), td(g.name + (g.private ? " (private)" : "")), td(money(g.amt), true),
+      td(g.perks.map(p => (p.qty > 1 ? p.qty + " × " : "") + p.title).join(", ") || "–"), td(g.student || "–")))));
+  }
+  return out;
+}
+function insights(M, cur, prev) {
+  const items = [];
+  const notIn = c => M.people.filter(p => p.by.has(c) && !p.by.has(cur));
+  if (prev) {
+    const lost = notIn(prev);
+    if (lost.length) items.push([`${num(lost.length)} people who gave to ${prev.label} haven't given yet. Last time they gave ${money(sum(lost, p => p.by.get(prev).amt))}.`, "lastRaffle"]);
+  }
+  const otherKind = M.camps.filter(c => c.kind !== cur.kind && c.i < cur.i && !c.summary).pop();
+  if (otherKind) {
+    const s = notIn(otherKind);
+    if (s.length) items.push([`${num(s.length)} donors to ${otherKind.label} aren't in ${cur.label} yet.`, "spring"]);
+  }
+  if (prev) {
+    const down = M.people.filter(p => p.by.has(cur) && p.by.has(prev) && p.by.get(cur).amt < p.by.get(prev).amt);
+    if (down.length) items.push([`${num(down.length)} people are in for less than last time, ${money(sum(down, p => p.by.get(prev).amt - p.by.get(cur).amt))} short in all.`, "upgrade"]);
+  }
+  const noStudent = cur.gifts.filter(g => !g.student);
+  if (noStudent.length) items.push([`${num(noStudent.length)} gifts (${money(sum(noStudent, g => g.amt))}) came in with no student named.`, null]);
+  if (cur.kind === "raffle" && cur.year === 2026) {
+    const T = tickets(cur), today = todayHouston(), next = DRAWS.filter(d => d.day >= today).slice(0, 2);
+    for (const d of next) items.push([`${shortDay(d.day)} draw, ${PRIZES[d.prize]}: ${num(T[d.prize] || 0)} tickets in so far, so one more ticket has about a 1 in ${num((T[d.prize] || 0) + 1)} chance.`, null]);
+  }
+  if (!items.length) return null;
+  return el("div", { class: "ana-insights" }, items.map(([text, seg]) => el("div", { class: "notice" + (seg ? " new" : "") },
+    el("span", { text }), seg ? el("button", { type: "button", class: "btn small", text: "Show them", onclick: () => { ST.tab = "contact"; ST.contact.seg = seg; ST.contact.show = 150; render(); } }) : null)));
+}
+function paceChart(sC, sP, cur, prev, aC, aP, nowK) {
+  const W = 720, H = 260, L = 64, R = 16, T = 14, B = 34;
+  const ks = [sC.from, sC.to, ...(sP && sP.pts.length ? [sP.from, sP.to] : [])], k0 = Math.min(...ks), k1 = Math.max(...ks, k0 + 1);
+  const maxY = Math.max(sC.total, sP ? sP.total : 0, 1) * 1.08;
+  const x = k => L + (W - L - R) * (k - k0) / (k1 - k0), y = v => T + (H - T - B) * (1 - v / maxY);
+  const path = s => s.pts.map((p, i) => `${i ? "L" : "M"}${x(p.k).toFixed(1)},${y(p.cum).toFixed(1)}`).join("");
+  const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}`, class: "ana-chart", role: "img", "aria-label": `Running total by day for ${cur.label}${prev ? " and " + prev.label : ""}` });
+  const step = niceStep(maxY / 4);
+  for (let v = 0; v <= maxY; v += step) svg.append(svgEl("line", { x1: L, x2: W - R, y1: y(v), y2: y(v), class: "grid" }), svgEl("text", { x: L - 6, y: y(v) + 4, "text-anchor": "end", class: "tick" }, money(v).replace(/,000$/, "k")));
+  const tickEvery = Math.max(1, Math.ceil((k1 - k0) / 10));
+  for (let k = k0; k <= k1; k += tickEvery) svg.append(svgEl("text", { x: x(k), y: H - 12, "text-anchor": "middle", class: "tick" }, k === 0 ? "★" : (k > 0 ? "+" : "") + k));
+  if (k0 <= 0 && k1 >= 0) svg.append(svgEl("line", { x1: x(0), x2: x(0), y1: T, y2: H - B, class: "zero" }));
+  if (sP && sP.pts.length) svg.append(svgEl("path", { d: path(sP), class: "line prev" }));
+  svg.append(svgEl("path", { d: path(sC), class: "line cur" }));
+  if (nowK != null) { const v = sC.at(nowK); svg.append(svgEl("circle", { cx: x(nowK), cy: y(v), r: 4.5, class: "dot" })); }
+  const legend = el("div", { class: "row small ana-legend" },
+    el("span", null, el("i", { class: "sw cur" }), `${cur.label} (★ ${shortDay(aC)})`),
+    prev && sP && sP.pts.length ? el("span", null, el("i", { class: "sw prev" }), `${prev.label} (★ ${shortDay(aP)})`) : null,
+    el("span", { class: "muted", text: "Days before and after ★" }));
+  return el("div", { class: "ana-chart-wrap" }, svg, legend);
+}
+function niceStep(v) { const p = Math.pow(10, Math.floor(Math.log10(Math.max(v, 1)))), n = v / p; return (n <= 1 ? 1 : n <= 2 ? 2 : n <= 5 ? 5 : 10) * p; }
+function tickets(c) {
+  const T = {};
+  for (const g of c.gifts) for (const p of g.perks) for (const [prize, k] of Object.entries(ticketsFor(p.title))) T[prize] = (T[prize] || 0) + k * p.qty;
+  return T;
+}
+
+/* ----- Who to contact ----- */
+const SEGS = [
+  ["lastRaffle", "Gave last time, not yet now"],
+  ["spring", "Gave to the other campaign, not this one"],
+  ["lapsed", "Anyone who ever gave, not yet now"],
+  ["upgrade", "In for less than last time"],
+  ["single", "Bought one prize, could take a package"],
+  ["big", "Biggest donors overall, not yet now"],
+];
+function segment(M, cur, prev, seg) {
+  const other = M.camps.filter(c => c.kind !== cur.kind && c.i < cur.i).pop();
+  const P = M.people, notCur = p => !p.by.has(cur);
+  let list;
+  if (seg === "lastRaffle") list = prev ? P.filter(p => p.by.has(prev) && notCur(p)) : [];
+  else if (seg === "spring") list = other ? P.filter(p => p.by.has(other) && notCur(p)) : [];
+  else if (seg === "lapsed") list = P.filter(p => notCur(p) && [...p.by.keys()].some(c => c.i < cur.i));
+  else if (seg === "upgrade") list = prev ? P.filter(p => p.by.has(cur) && p.by.has(prev) && p.by.get(cur).amt < p.by.get(prev).amt) : [];
+  else if (seg === "single") list = P.filter(p => p.by.has(cur) && p.by.get(cur).amt <= 72 && p.by.get(cur).perks.length && p.by.get(cur).perks.every(x => /single/i.test(perkKind(x))));
+  else list = P.filter(p => notCur(p) && p.total >= 360);
+  return list.map(p => {
+    const pa = prev && p.by.has(prev) ? p.by.get(prev).amt : 0, oa = other && p.by.has(other) ? p.by.get(other).amt : 0, ca = p.by.has(cur) ? p.by.get(cur).amt : 0;
+    const base = pa || (seg === "single" ? 0 : Math.min(oa, 500)) || Math.min(p.total / Math.max(1, p.by.size), 500);
+    const score = seg === "upgrade" ? pa - ca : pa * 3 + oa + p.total / 4 + (p.lastCamp && p.lastCamp.i >= cur.i - 2 ? 50 : 0);
+    return { p, pa, oa, ca, score, ask: suggestAsk(seg === "upgrade" ? pa : base, ca, seg), other };
+  });
+}
+function history(p, M) {
+  return [...p.by.entries()].sort((a, b) => a[0].i - b[0].i).map(([c, b]) => `${short(c)} ${money(b.amt)}`).join(" · ");
+}
+const short = c => (c.kind === "raffle" ? "R" : "S") + String(c.year).slice(2);
+function viewContact(M, cur) {
+  if (!cur) return empty();
+  const prev = M.campByKey.get(ST.cmp), C = ST.contact;
+  let rows = segment(M, cur, prev, C.seg);
+  const students = [...new Set(rows.flatMap(r => r.p.students))].sort((a, b) => a.localeCompare(b));
+  const q = C.q.trim().toLowerCase();
+  rows = rows.filter(r => (!q || [r.p.name, r.p.email, r.p.phone, r.p.city, ...r.p.students].join(" ").toLowerCase().includes(q))
+    && (!C.student || r.p.students.some(s => studentKey(s) === studentKey(C.student)))
+    && (C.need === "any" || (C.need === "phone" ? r.p.phone : C.need === "email" ? r.p.email : (r.p.phone || r.p.email)))
+    && (!C.hideDone || !ST.marks[r.p.id]));
+  const sorters = { score: (a, b) => b.score - a.score, name: (a, b) => a.p.name.localeCompare(b.p.name), total: (a, b) => b.p.total - a.p.total };
+  rows.sort(sorters[C.sort] || sorters.score);
+  const done = segment(M, cur, prev, C.seg).filter(r => ST.marks[r.p.id]).length;
+  const out = [picker()];
+  out.push(el("div", { class: "ana-segs" }, SEGS.map(([k, l]) => el("button", { type: "button", class: "btn small" + (C.seg === k ? " primary" : ""), text: l, onclick: () => { C.seg = k; C.show = 150; render(); } }))));
+  const segNote = {
+    lastRaffle: prev ? `People who gave to ${prev.label} and haven't given to ${cur.label}. Start at the top: they gave the most last time.` : "Pick a campaign to compare with above.",
+    spring: `People who gave to ${(rows[0] && rows[0].other ? rows[0].other.label : "the other campaign")} but not to ${cur.label}.`,
+    lapsed: `Everyone who gave to any earlier campaign and not to ${cur.label}.`,
+    upgrade: prev ? `People already in ${cur.label} for less than they gave to ${prev.label}. The ask is the next step up.` : "Pick a campaign to compare with above.",
+    single: "People in for one $36 or $50 prize. A package puts them in every drawing.",
+    big: `Donors who gave $360 or more in all, not in ${cur.label} yet.`,
+  }[C.seg];
+  out.push(el("p", { class: "small muted", text: segNote + " Email and call links open your own apps; nothing is sent from this page." }));
+  const search = el("input", { type: "search", placeholder: "Find a name, email, phone, city or student", value: C.q, "aria-label": "Find in this list", style: "flex:1;min-width:200px" });
+  search.addEventListener("input", () => { C.q = search.value; C.show = 150; const pos = search.selectionStart; render(); const s = ST.root.querySelector('input[type="search"]'); if (s) { s.focus(); try { s.setSelectionRange(pos, pos); } catch {} } });
+  const stuSel = el("select", { "aria-label": "Student", onchange: e => { C.student = e.target.value; C.show = 150; render(); } }, el("option", { value: "", text: "Any student" }), students.map(s => el("option", { value: s, text: s })));
+  stuSel.value = C.student;
+  const needSel = el("select", { "aria-label": "Contact details", onchange: e => { C.need = e.target.value; render(); } },
+    [["any", "With or without contact details"], ["either", "Has a phone or email"], ["phone", "Has a phone"], ["email", "Has an email"]].map(([v, t]) => el("option", { value: v, text: t })));
+  needSel.value = C.need;
+  const sortSel = el("select", { "aria-label": "Sort", onchange: e => { C.sort = e.target.value; render(); } }, [["score", "Best leads first"], ["total", "Most given overall"], ["name", "By name"]].map(([v, t]) => el("option", { value: v, text: t })));
+  sortSel.value = C.sort;
+  const hide = el("input", { type: "checkbox" }); hide.checked = C.hideDone; hide.addEventListener("change", () => { C.hideDone = hide.checked; render(); });
+  out.push(el("div", { class: "row" }, search, stuSel, needSel, sortSel, el("label", { class: "check" }, hide, `Hide people marked reached (${done})`)));
+  const pastAmt = rows.map(r => r.pa || r.oa || 0);
+  out.push(el("div", { class: "stats" }, stat(num(rows.length), "people in this list"), stat(num(rows.filter(r => r.p.phone).length), "with a phone"), stat(num(rows.filter(r => r.p.email).length), "with an email"),
+    C.seg === "upgrade" ? stat(money(sum(rows, r => r.pa - r.ca)), "short of last time") : stat(money(sum(pastAmt)), prev && C.seg === "lastRaffle" ? `they gave to ${prev.label}` : "they gave last time")));
+  out.push(el("div", { class: "row" },
+    el("button", { class: "btn", type: "button", text: "Copy emails", onclick: () => copy(rows.filter(r => r.p.email).map(r => r.p.email).join("; "), "Emails copied. Paste them into Bcc.") }),
+    el("button", { class: "btn", type: "button", text: "Copy names and phones", onclick: () => copy(rows.filter(r => r.p.phone).map(r => `${r.p.name}\t${fmtPhone(r.p)}`).join("\n"), "Copied. Paste into a sheet or a note.") }),
+    el("button", { class: "btn", type: "button", text: "Download this list (.xlsx)", onclick: () => download(rows, cur, prev, false) }),
+    el("button", { class: "btn", type: "button", text: "One tab per student (.xlsx)", onclick: () => download(rows, cur, prev, true) })));
+  const shown = rows.slice(0, C.show);
+  out.push(table(["Name", "Gave before", "Suggested ask", "Through", "Reach them", "Reached"], shown.map(r => contactRow(r, M)), { tall: true }));
+  if (rows.length > shown.length) out.push(el("div", { class: "row" }, el("button", { class: "btn", type: "button", text: `Show ${Math.min(150, rows.length - shown.length)} more of ${num(rows.length - shown.length)}`, onclick: () => { C.show += 150; render(); } })));
+  out.push(el("p", { class: "small muted", text: "Gave before: R is a raffle and S a spring campaign, with the year. Marks are kept on this device only." }));
+  return out;
+}
+function fmtPhone(p) { const d = p.phone.replace(/\D/g, ""); return p.us && d.length === 10 ? `(${d.slice(0, 3)}) ${d.slice(3, 6)}-${d.slice(6)}` : p.phone; }
+function telHref(p) { const d = p.phone.replace(/[^\d+]/g, ""); return "tel:" + (p.us && d.length === 10 ? "+1" + d : d); }
+function contactRow(r, M) {
+  const p = r.p, mark = ST.marks[p.id];
+  const first = (p.first || p.name).split(/\s+(and|&)\s+/i)[0];
+  const subj = encodeURIComponent("TGA Chanukah Raffle"), bodyTxt = encodeURIComponent(`Hi ${first},\n\n`);
+  const reach = el("div", { class: "ana-reach" },
+    p.phone ? el("a", { href: telHref(p), text: fmtPhone(p) }) : null,
+    p.phone && p.us ? el("a", { href: "sms:" + telHref(p).slice(4), class: "small", text: "Text" }) : null,
+    p.email ? el("a", { href: `mailto:${p.email}?subject=${subj}&body=${bodyTxt}`, text: p.email }) : null,
+    !p.phone && !p.email ? el("span", { class: "muted small", text: p.students[0] ? `No details on file; ask ${p.students[0]}` : "No details on file" }) : null);
+  const btn = el("button", { type: "button", class: "btn small" + (mark ? " primary" : ""), text: mark ? `Reached ${shortDay(mark.at.slice(0, 10))}` : "Mark reached",
+    onclick: async () => { if (ST.marks[p.id]) delete ST.marks[p.id]; else ST.marks[p.id] = { at: new Date().toISOString() }; await saveMarks(); render(); } });
+  return el("tr", null,
+    td(el("div", null, el("strong", { text: p.name }), p.city ? el("div", { class: "muted small", text: p.city }) : null)),
+    td(el("span", { class: "small", text: history(p, M) })),
+    td(el("span", { class: "small", text: r.ask })),
+    td(el("span", { class: "small", text: p.students.slice(0, 2).join(", ") || "–" })),
+    td(reach), td(btn));
+}
+async function copy(text, ok) {
+  if (!text) { toast("Nobody in this list has that."); return; }
+  try { await navigator.clipboard.writeText(text); toast(ok); } catch { toast("Copy was blocked here. Use the download instead."); }
+}
+function download(rows, cur, prev, perStudent) {
+  if (!window.XLSX) { toast("The spreadsheet tool didn't load. Reload the page and try again."); return; }
+  const head = ["Name", "Phone", "Email", "City", "Gave before", "Suggested ask", "Student", prev ? `${prev.label} $` : "Last time $", "Total ever $", "Reached"];
+  const line = r => [r.p.name, r.p.phone ? fmtPhone(r.p) : "", r.p.email, r.p.city, history(r.p), r.ask, r.p.students.join(", "), r.pa || "", Math.round(r.p.total), ST.marks[r.p.id] ? ST.marks[r.p.id].at.slice(0, 10) : ""];
+  const wb = XLSX.utils.book_new();
+  if (perStudent) {
+    const groups = new Map();
+    for (const r of rows) { const s = r.p.students[0] || "No student"; if (!groups.has(s)) groups.set(s, []); groups.get(s).push(r); }
+    const used = new Set();
+    for (const [s, list] of [...groups].sort((a, b) => b[1].length - a[1].length)) {
+      let n = s.replace(/[\\\/?*\[\]:]/g, "").slice(0, 28) || "Sheet"; while (used.has(n)) n = n.slice(0, 26) + used.size; used.add(n);
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([head, ...list.map(line)]), n);
+    }
+  } else XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([head, ...rows.map(line)]), "Contact list");
+  XLSX.writeFile(wb, `TGA contact list - ${cur.label}.xlsx`);
+}
+
+/* ----- Prizes and packages ----- */
+function kinds(c) {
+  const k = new Map(), add = (name, orders, units, amt) => { const e = k.get(name) || { orders: 0, units: 0, amt: 0 }; e.orders += orders; e.units += units; e.amt += amt; k.set(name, e); };
+  for (const g of c.gifts) {
+    if (!g.perks.length) { add("No prize picked", 1, 0, g.amt); continue; }
+    const kindsHere = new Set();
+    for (const p of g.perks) { const n = perkKind(p); add(n, kindsHere.has(n) ? 0 : 1, p.qty, p.price * p.qty || 0); kindsHere.add(n); }
+  }
+  return k;
+}
+function priceBands(c) {
+  const b = new Map(), bands = [[500, "$500+"], [360, "$360 to $499"], [250, "$250 to $359"], [180, "$180 to $249"], [100, "$100 to $179"], [50, "$50 to $99"], [36, "$36 to $49"], [0, "Under $36"]];
+  for (const g of c.gifts) { const l = bands.find(([v]) => g.amt >= v)[1]; const e = b.get(l) || { n: 0, amt: 0 }; e.n++; e.amt += g.amt; b.set(l, e); }
+  return bands.map(([, l]) => [l, b.get(l) || { n: 0, amt: 0 }]);
+}
+function viewPrizes(M, cur) {
+  if (!cur) return empty();
+  const prev = M.campByKey.get(ST.cmp), out = [picker()];
+  const kc = kinds(cur), kp = prev ? kinds(prev) : new Map(), oc = cur.gifts.length || 1, op = prev ? prev.gifts.length || 1 : 1;
+  const names = KIND_ORDER.filter(n => kc.has(n) || kp.has(n));
+  out.push(el("h3", { text: "What people picked" }), el("p", { class: "small muted", text: "Orders count a gift once per kind it included. Shares are of all gifts in that campaign." }));
+  out.push(table(["Kind", "Orders", "Share", "Units", "$ (list price)", ...(prev ? [`${prev.label} orders`, `${prev.label} share`] : [])], names.map(n => {
+    const a = kc.get(n) || { orders: 0, units: 0, amt: 0 }, b = kp.get(n) || { orders: 0 };
+    return el("tr", null, td(n), td(num(a.orders), true), td(pct(a.orders, oc), true), td(num(a.units), true), td(a.amt ? money(a.amt) : "–", true), ...(prev ? [td(num(b.orders), true), td(pct(b.orders, op), true)] : []));
+  })));
+  const bc = priceBands(cur), bp = prev ? priceBands(prev) : [];
+  out.push(el("h3", { text: "Gift sizes" }), table(["Gift size", "Gifts", "Share", "$", ...(prev ? [`${prev.label} gifts`, `${prev.label} share`] : [])], bc.map(([l, a], i) => el("tr", null,
+    td(l), td(num(a.n), true), td(pct(a.n, oc), true), td(money(a.amt), true), ...(prev ? [td(num(bp[i][1].n), true), td(pct(bp[i][1].n, op), true)] : [])))));
+  // titles as sold
+  const titles = new Map();
+  for (const g of cur.gifts) for (const p of g.perks) { const e = titles.get(p.title) || { units: 0, amt: 0 }; e.units += p.qty; e.amt += p.price * p.qty; titles.set(p.title, e); }
+  out.push(el("h3", { text: `${cur.label}: each item as sold` }), table(["Item", "Units", "$ (list price)"], [...titles].sort((a, b) => b[1].amt - a[1].amt).map(([t, e]) => el("tr", null, td(t), td(num(e.units), true), td(money(e.amt), true)))));
+  if (cur.kind === "raffle" && cur.year === 2026) {
+    const T = tickets(cur), today = todayHouston();
+    out.push(el("h3", { text: "Tickets in each drawing" }), el("p", { class: "small muted", text: "From the packages and prizes picked. The Draw desk's own count after its checks is the one used for the drawing." }),
+      table(["Night", "Draw date", "Prize", "Tickets", "Chance per ticket"], DRAWS.map(d => el("tr", { class: d.day < today ? "muted" : null },
+        td(String(d.n)), td(shortDay(d.day)), td(PRIZES[d.prize]), td(num(T[d.prize] || 0), true), td(T[d.prize] ? `1 in ${num(T[d.prize])}` : "–", true)))));
+  }
+  return out;
+}
+
+/* ----- Students ----- */
+function viewStudents(M, cur) {
+  if (!cur) return empty();
+  const prev = M.campByKey.get(ST.cmp), out = [picker()];
+  const other = M.camps.filter(c => c.kind !== cur.kind && c.i < cur.i).pop();
+  const S = new Map(), get = s => { const k = studentKey(s); if (!S.has(k)) S.set(k, { name: s, cur: 0, curN: 0, prev: 0, other: 0, left: 0, leftAmt: 0 }); return S.get(k); };
+  for (const g of cur.gifts) if (g.student) { const e = get(g.student); e.cur += g.amt; e.curN++; }
+  if (prev) for (const g of prev.gifts) if (g.student) get(g.student).prev += g.amt;
+  if (other) for (const g of other.gifts) if (g.student) get(g.student).other += g.amt;
+  for (const p of M.people) if (!p.by.has(cur) && p.students[0] && [...p.by.keys()].some(c => c.i < cur.i)) { const e = get(p.students[0]); e.left++; e.leftAmt += (prev && p.by.get(prev)?.amt) || 0; }
+  const list = [...S.values()].filter(e => e.cur || e.prev || e.other || e.left).sort((a, b) => b.cur - a.cur || b.left - a.left);
+  out.push(el("p", { class: "small muted", text: `"Left to ask" counts past donors who last gave through that student and aren't in ${cur.label} yet. The button gives that student's list.` }));
+  out.push(table(["Student", `${cur.label} $`, "Orders", ...(prev ? [`${prev.label} $`] : []), ...(other ? [`${other.label} $`] : []), "Left to ask", ""], list.map(e => el("tr", null,
+    td(e.name), td(money(e.cur), true), td(num(e.curN), true), ...(prev ? [td(e.prev ? money(e.prev) : "–", true)] : []), ...(other ? [td(e.other ? money(e.other) : "–", true)] : []), td(num(e.left), true),
+    td(e.left ? el("button", { class: "btn small", type: "button", text: "Her list", onclick: () => { ST.tab = "contact"; ST.contact.seg = "lapsed"; ST.contact.student = e.name; ST.contact.q = ""; render(); } }) : "")))));
+  return out;
+}
+
+/* ----- All campaigns ----- */
+function viewHistory(M) {
+  const out = [];
+  const rows = M.camps.map((c, i) => {
+    const ppl = M.people.filter(p => p.by.has(c)), amts = c.gifts.map(g => g.amt), raised = sum(amts), matched = sum(c.gifts, g => g.matched);
+    const fresh = ppl.filter(p => p.firstCamp === c).length;
+    const before = M.camps.filter(x => x.kind === c.kind && x.i < c.i).pop();
+    const back = before ? M.people.filter(p => p.by.has(before) && p.by.has(c)).length : null, beforeN = before ? M.people.filter(p => p.by.has(before)).length : 0;
+    return el("tr", null, td(c.label + (c.live ? " (live)" : "")), td(c.first ? `${shortDay(c.first)} to ${shortDay(c.last)}` : "totals only"), td(money(raised), true), td(matched > raised + 1 ? money(matched) : "–", true),
+      td(c.summary ? "–" : num(c.gifts.length), true), td(num(ppl.length), true), td(money(raised / (ppl.length || 1)), true), td(c.summary ? "–" : money(median(amts)), true),
+      td(i ? `${num(fresh)} (${pct(fresh, ppl.length)})` : "–", true), td(back != null ? `${num(back)} of ${num(beforeN)} (${pct(back, beforeN)})` : "–", true));
+  });
+  out.push(el("h3", { text: "Every campaign loaded" }), table(["Campaign", "Dates", "Raised", "With match", "Gifts", "Donors", "Avg per donor", "Median gift", "New donors", "Came back from the one before"], rows));
+  out.push(el("p", { class: "small muted", text: "Raised is what donors gave, before matching and without tips. New donors gave for the first time in that campaign, counting only the campaigns loaded here. Came back compares with the same kind of campaign before it." }));
+  // overlap between the kinds in each year
+  const years = [...new Set(M.camps.map(c => c.year))];
+  const both = years.map(y => { const s = M.camps.find(c => c.year === y && c.kind === "campaign"), r = M.camps.find(c => c.year === y && c.kind === "raffle"); if (!s || !r) return null;
+    const ns = M.people.filter(p => p.by.has(s)).length, nr = M.people.filter(p => p.by.has(r)).length, nb = M.people.filter(p => p.by.has(s) && p.by.has(r)).length;
+    return el("tr", null, td(String(y)), td(num(ns), true), td(num(nr), true), td(num(nb), true), td(pct(nb, nr), true)); }).filter(Boolean);
+  if (both.length) out.push(el("h3", { text: "Spring campaign and raffle, same year" }), table(["Year", "Spring donors", "Raffle donors", "Gave to both", "Of raffle donors"], both));
+  // top donors
+  const top = [...M.people].sort((a, b) => b.total - a.total).slice(0, 40);
+  out.push(el("h3", { text: "Top donors across all campaigns" }), table(["Name", ...M.camps.map(short), "Total", "Student"], top.map(p => el("tr", null,
+    td(p.name), ...M.camps.map(c => td(p.by.has(c) ? money(p.by.get(c).amt) : "", true)), td(money(p.total), true), td(el("span", { class: "small", text: p.students[0] || "" }))))));
+  out.push(el("p", { class: "small muted", text: M.camps.map(c => `${short(c)} = ${c.label}`).join(" · ") }));
+  return out;
+}
+
+/* ----- Data ----- */
+function viewData(M) {
+  const out = [];
+  const input = el("input", { type: "file", multiple: true, accept: ".csv,.xlsx,.xls", hidden: true, id: "anaFile" });
+  input.addEventListener("change", e => { const f = [...e.target.files]; e.target.value = ""; if (f.length) readFiles(f); });
+  const drop = el("div", { class: "drop", id: "anaDrop" },
+    el("div", { style: "display:grid;gap:4px;min-width:0" }, el("strong", { text: "Add CauseMatch donation exports" }),
+      el("span", { class: "muted small", text: "Any campaign, any year, .csv or .xlsx. A workbook with a donation list sheet works too. Files stay in this browser, saved on this device in a form that opens only after the organizer password." })),
+    el("div", { class: "row" }, el("label", { class: "btn primary", for: "anaFile", text: "Choose files" }), input));
+  ["dragenter", "dragover"].forEach(t => drop.addEventListener(t, e => { e.preventDefault(); drop.classList.add("over"); }));
+  ["dragleave", "drop"].forEach(t => drop.addEventListener(t, e => { e.preventDefault(); drop.classList.remove("over"); }));
+  drop.addEventListener("drop", e => { const f = [...e.dataTransfer.files]; if (f.length) readFiles(f); });
+  out.push(drop);
+  const live = liveTable();
+  out.push(el("div", { class: "notice" + (live ? " good" : " warn"), text: live ? "The raffle file loaded on the Draw desk is included automatically, so the numbers follow each new export you load there." : "Load this year's raffle export on the Draw desk tab and it shows up here too." }));
+  if (ST.pack) out.push(el("div", { class: "notice good", text: `The site's own data pack is loaded${ST.pack.built ? ", built " + ST.pack.built : ""}: ${ST.pack.tables.map(t => t.name).join(", ")}.` }));
+  // which file each campaign comes from
+  out.push(el("h3", { text: "Campaigns and where they come from" }), table(["Campaign", "Gifts", "Raised", "From"], M.camps.map(c => el("tr", null, td(c.label), td(c.summary ? "totals" : num(c.gifts.length), true), td(money(sum(c.gifts, g => g.amt)), true), td(el("span", { class: "small", text: c.src }))))));
+  out.push(el("p", { class: "small muted", text: "When two files hold the same campaign, the newest one is used, so load a fresh export whenever you want the latest numbers." }));
+  if (ST.tables.length) {
+    out.push(el("h3", { text: "Files saved on this device" }), table(["File", "Rows", "Added", ""], ST.tables.map(t => el("tr", null, td(t.name), td(num(t.rows.length), true), td(t.added ? shortDay(t.added.slice(0, 10)) : ""),
+      td(el("button", { class: "btn small", type: "button", text: "Remove", onclick: async () => { ST.tables = ST.tables.filter(x => x !== t); ST.dirty = true; await saveTables(); render(); } }))))));
+    out.push(el("div", { class: "row" }, el("button", { class: "btn", type: "button", text: "Remove all files and marks from this device", onclick: async () => {
+      ST.tables = []; ST.marks = {}; ST.dirty = true; await idbSet("tables", undefined); await idbSet("marks", undefined); toast("Removed from this device."); render(); } })));
+  }
+  out.push(el("p", { class: "small muted", text: "Where the files are: the 2023 to 2025 workbook is \"TGA CAMPAIGN DATA 23-25.xlsx\" in Aaron's OneDrive; the spring 2026 and raffle 2025 export is in the TGA finance Drive under TGA Campaigns and Raffles, folder 05; each campaign's export can also be downloaded from CauseMatch." }));
+  return out;
+}
+
+/* ---------- Hooks used by the desk ---------- */
+window.TGAAnalysis = {
+  async mount(root, ctx) {
+    ST.root = root; ST.ctx = ctx; ST.loaded = false; ST.dirty = true;
+    try { ST.tab = sessionStorage.getItem("tga-raffle:anaTab") || ST.tab; } catch {}
+    root.replaceChildren(el("p", { class: "muted", text: "Opening the campaign data…" }));
+    if (!signingKeyBytes()) { root.replaceChildren(el("div", { class: "notice warn", text: "Sign in again to open the campaign data." })); return; }
+    await loadDevice();
+    if (!ST.packTried) { ST.packTried = true; ST.pack = await openPack(); }
+    ST.loaded = true; shell(); render();
+  },
+  shown() { render(); },
+  liveChanged() { ST.dirty = true; if (ST.root && ST.root.offsetParent !== null) render(); },
+  reset() { Object.assign(ST, { tables: [], pack: null, packTried: false, model: null, dirty: true, marks: {}, loaded: false, root: null }); DEV_KEY = null; },
+  _core: { parseWhen, trimTable, giftsFrom, build, segment, series, anchorDay, launchDay, perkKind, ticketsFor, suggestAsk, kinds, tickets, nameKey },
+};
+})();

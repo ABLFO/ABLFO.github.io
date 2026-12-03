@@ -606,7 +606,7 @@ function picker() {
 function stat(value, label, cls) { return el("div", { class: "stat" + (cls ? " " + cls : "") }, el("b", { text: value }), el("span", { text: label })); }
 function table(headers, rows, opts = {}) {
   return el("div", { class: "table-wrap scroll" + (opts.tall ? " ana-tall" : "") }, el("table", null,
-    el("thead", null, el("tr", null, headers.map(h => el("th", { class: /^[$#%]|^(Raised|Gifts|Donors|Avg|Median|Orders|Tickets|Share|Last|This|Came|New|Total|Left)/.test(h) ? "r" : null, text: h })))),
+    el("thead", null, el("tr", null, headers.map(h => el("th", { class: /^[$#%]|^\d{4} (that|total)|^(Raised|Gifts|Donors|Avg|Median|Orders|Tickets|Share|Last|This|Came|New|Total|Left|Students selling|Ahead)/.test(h) ? "r" : null, text: h })))),
     el("tbody", null, rows)));
 }
 const td = (v, r) => el("td", { class: r ? "r" : null }, v);
@@ -668,15 +668,7 @@ function viewToday(M, cur) {
   }
   out.push(insights(M, cur, prev));
   out.push(el("h3", { text: "Money in, day by day" }), paceChart(sC, sP, cur, prev, aC, aP, ongoing ? endK : null));
-  // last 10 days side by side
-  const lastK = ongoing ? endK : sC.to, rows = [];
-  for (let k = Math.max(sC.from, lastK - 9); k <= lastK; k++) {
-    const c = sC.pts.find(p => p.k === k), p = sP && sP.pts.find(x => x.k === k);
-    rows.push(el("tr", null, td(shortDay(dayStr(dayNum(aC) + k)) + (k === 0 ? " ★" : "")), td(c ? money(c.day) : "$0", true), td(c ? money(c.cum) : money(sC.at(k)), true),
-      prev ? td(p ? money(p.day) : "$0", true) : null, prev ? td(money(sP.at(k)), true) : null, prev ? td(shortDay(dayStr(dayNum(aP) + k))) : null));
-  }
-  out.push(el("p", { class: "small muted", text: `★ marks ${anchorWord}.` }));
-  out.push(table(["Day", "That day", "Running total", ...(prev ? [`${prev.label} that day`, `${prev.label} running`, "Their date"] : [])], rows.reverse()));
+  out.push(dayTable(M, cur, prev, aC, aP, sC.from, ongoing ? endK : sC.to, anchorWord));
   // the newest gifts
   const recent = [...cur.gifts].filter(g => g.t).sort((a, b) => b.t - a.t).slice(0, 12);
   if (recent.length) {
@@ -685,6 +677,78 @@ function viewToday(M, cur) {
       td(g.perks.map(p => (p.qty > 1 ? p.qty + " × " : "") + p.title).join(", ") || "–"), td(g.student || "–")))));
   }
   return out;
+}
+// tickets in one gift, any year: "N tickets in each" counts N per prize in the bundle, a single prize counts 1
+function anyTickets(g) {
+  let n = 0;
+  for (const p of g.perks) {
+    const m = p.title.match(/(\d+)\s*tickets?\s*in\s*each/i);
+    n += (m ? +m[1] * (/gold|silver/i.test(p.title) ? 4 : 8) : 1) * (p.qty || 1);
+  }
+  return n;
+}
+// one row per day of the campaign: that day's numbers, running totals, and the comparison year on the same day
+function dayRows(M, c, anchor, k0, k1) {
+  const personOf = new Map(); for (const p of M.people) for (const g of p.gifts) personOf.set(g, p);
+  const a = dayNum(anchor), per = new Map();
+  for (const g of c.gifts) if (g.day) {
+    const k = dayNum(g.day) - a, e = per.get(k) || { amt: 0, gifts: 0, tix: 0, donors: new Set(), students: new Set(), noStu: 0 };
+    e.amt += g.amt; e.gifts++; e.tix += anyTickets(g);
+    e.donors.add(personOf.get(g) || g); if (g.student) e.students.add(g.student); else e.noStu++;
+    per.set(k, e);
+  }
+  const seen = new Set(), sellers = new Set(), rows = [];
+  let cAmt = 0, cGifts = 0, cTix = 0;
+  for (let k = k0; k <= k1; k++) {
+    const e = per.get(k) || { amt: 0, gifts: 0, tix: 0, donors: new Set(), students: new Set(), noStu: 0 };
+    let fresh = 0; for (const d of e.donors) if (!seen.has(d)) { seen.add(d); fresh++; }
+    let newSellers = 0; for (const s of e.students) if (!sellers.has(s)) { sellers.add(s); newSellers++; }
+    cAmt += e.amt; cGifts += e.gifts; cTix += e.tix;
+    rows.push({ k, day: dayStr(a + k), amt: e.amt, gifts: e.gifts, tix: e.tix, donors: e.donors.size, fresh, students: e.students.size, newSellers,
+      cAmt, cGifts, cTix, cDonors: seen.size, cSellers: sellers.size });
+  }
+  return rows;
+}
+function dayTable(M, cur, prev, aC, aP, k0, k1, anchorWord) {
+  const P = prev && !prev.summary ? prev : null;
+  const rc = dayRows(M, cur, aC, k0, k1);
+  const rp = P ? new Map(dayRows(M, P, aP, Math.min(k0, P.gifts.filter(g => g.day).reduce((m, g) => Math.min(m, dayNum(g.day) - dayNum(aP)), 0)), k1).map(r => [r.k, r])) : null;
+  const draws = cur.kind === "raffle" && cur.year === 2026 ? new Map(DRAWS.map(d => [d.day, d])) : new Map();
+  const label = r => shortDay(r.day) + " " + new Date(r.day + "T12:00:00Z").toLocaleDateString("en-US", { weekday: "short", timeZone: "UTC" });
+  const note = r => [r.k === 0 ? "★" : "", draws.has(r.day) ? [...DRAWS].filter(d => d.day === r.day).map(d => "Draw: " + PRIZES[d.prize]).join(", ") : ""].filter(Boolean).join(" ");
+  const y = P ? P.label.replace(/\D+/g, "") || P.label : "";
+  const head = ["Date", "Note", "Raised", "Gifts", "Tickets", "Donors", "New donors", "Students selling", "Avg gift",
+    "Total raised", "Total tickets", "Total donors", "Total students", ...(P ? [`${y} date`, `${y} that day`, `${y} total`, `Ahead or behind ${y}`] : [])];
+  const cells = r => {
+    const p = rp && rp.get(r.k), diff = p ? r.cAmt - p.cAmt : null;
+    return [label(r), note(r), money(r.amt), num(r.gifts), num(r.tix), num(r.donors), num(r.fresh), num(r.students), r.gifts ? money(r.amt / r.gifts) : "–",
+      money(r.cAmt), num(r.cTix), num(r.cDonors), num(r.cSellers), ...(P ? [shortDay(dayStr(dayNum(aP) + r.k)), p ? money(p.amt) : "$0", p ? money(p.cAmt) : "–", diff == null ? "–" : (diff >= 0 ? "+" : "−") + money(Math.abs(diff))] : [])];
+  };
+  const isNum = i => i >= 2 && !(P && i === 13);
+  const body = rc.map(r => el("tr", { class: r.k === k1 ? "ana-today" : null }, cells(r).map((v, i) => {
+    const t = td(v, isNum(i));
+    if (P && i === head.length - 1 && /^−/.test(v)) t.classList.add("neg");
+    return t;
+  })));
+  const last = rc[rc.length - 1] || { cAmt: 0, cGifts: 0, cTix: 0, cDonors: 0, cSellers: 0 }, lp = rp && rp.get(k1);
+  const daysWithGifts = rc.filter(r => r.gifts).length;
+  body.push(el("tr", { class: "ana-total" }, td(`${num(rc.length)} days`), td(`${num(daysWithGifts)} with gifts`), td(money(last.cAmt), true), td(num(last.cGifts), true), td(num(last.cTix), true),
+    td(num(last.cDonors), true), td(num(last.cDonors), true), td(num(last.cSellers), true), td(last.cGifts ? money(last.cAmt / last.cGifts) : "–", true),
+    td(money(last.cAmt), true), td(num(last.cTix), true), td(num(last.cDonors), true), td(num(last.cSellers), true),
+    ...(P ? [td(""), td(lp ? money(sum([...rp.values()].filter(r => r.k >= k0 && r.k <= k1), r => r.amt)) : "–", true), td(lp ? money(lp.cAmt) : "–", true),
+      td(lp ? ((last.cAmt - lp.cAmt) >= 0 ? "+" : "−") + money(Math.abs(last.cAmt - lp.cAmt)) : "–", true)] : [])));
+  const xlsx = () => {
+    if (!window.XLSX) { toast("The spreadsheet tool didn't load. Reload the page and try again."); return; }
+    const aoa = [head, ...rc.map(cells)];
+    const wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(aoa), "Day by day");
+    XLSX.writeFile(wb, `${cur.label} day by day.xlsx`);
+  };
+  return el("div", { style: "display:grid;gap:8px" },
+    el("div", { class: "row", style: "justify-content:space-between" },
+      el("h3", { text: "Day by day" }),
+      el("button", { type: "button", class: "btn small", text: "Download (.xlsx)", onclick: xlsx })),
+    el("p", { class: "small muted", text: `One row per day. "Total" columns are running totals up to that day. Tickets count every ticket in a bundle (10 in each of 8 prizes is 80). New donors are people giving for the first time in this campaign; students selling counts the girls named on that day's gifts. ★ marks ${anchorWord}${P ? `; ${y} is lined up to the same day` : ""}.` }),
+    table(head, body, { tall: true }));
 }
 function insights(M, cur, prev) {
   const items = [];

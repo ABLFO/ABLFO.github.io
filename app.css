@@ -469,7 +469,7 @@ details summary { cursor: pointer; font-weight: 600; font-size: 14px; }
 .desk-tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); overflow-x: auto; }
 .desk-tab { font: inherit; font-weight: 600; font-size: 15px; background: none; border: 0; border-bottom: 3px solid transparent; color: var(--muted); padding: 10px 14px; cursor: pointer; white-space: nowrap; }
 .desk-tab[aria-selected="true"] { color: var(--ink); border-bottom-color: var(--gold); }
-#desk[data-tab="analysis"] > section:not(#anaView), #desk[data-tab="analysis"] > .sponsors { display: none; }
+#desk[data-tab="analysis"] > section:not(#anaView):not(#uploadBar), #desk[data-tab="analysis"] > .sponsors { display: none; }
 #desk:not([data-tab="analysis"]) > #anaView { display: none; }
 .ana { display: grid; gap: 16px; min-width: 0; }
 .ana-tabs { display: flex; flex-wrap: wrap; gap: 6px; }
@@ -516,3 +516,4 @@ details summary { cursor: pointer; font-weight: 600; font-size: 14px; }
 .ana-list .row { align-items: center; gap: 10px; }
 .ana-list .row .btn { margin-left: auto; }
 .ana-text { white-space: pre-wrap; font: 13px/1.45 ui-sans-serif, system-ui, sans-serif; max-height: 320px; overflow: auto; margin: 8px 0 0; padding: 8px 10px; border-radius: 8px; background: var(--bg); border: 1px solid var(--line); }
+.upload-bar { margin-bottom: 4px; }

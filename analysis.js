@@ -557,7 +557,7 @@ function holdsThisRaffle(t) {
   }
   return false;
 }
-async function readFiles(files) {
+async function readFiles(files, opt = {}) {
   if (!window.XLSX) { toast("The spreadsheet reader didn't load. Check the connection and reload the page."); return; }
   let added = 0, skipped = [], toDesk = null;
   for (const f of files) {
@@ -576,9 +576,10 @@ async function readFiles(files) {
   const saved = added ? await saveTables() : true;
   let desk = false;
   if (toDesk && ST.ctx && ST.ctx.loadRaffle) { try { await ST.ctx.loadRaffle(toDesk); desk = true; } catch {} }
-  toast(added ? `Added ${added} ${added === 1 ? "sheet" : "sheets"} of donations${saved ? ", saved on this device" : " (couldn't save on this device; they stay until you sign out)"}.` + (skipped.length ? ` Skipped ${skipped.join(", ")}: no donation list found.` : "")
-    : `No donation list found in ${skipped.join(", ")}. Use a CauseMatch donations export (.csv or .xlsx).`) + (desk ? ` ${toDesk.name} is on the Draw desk too.` : "");
+  if (added || !opt.quiet) toast((added ? `Added ${added} ${added === 1 ? "sheet" : "sheets"} of donations to the analysis${saved ? ", saved on this device" : " (couldn't save on this device; they stay until you sign out)"}.` + (skipped.length ? ` Skipped ${skipped.join(", ")}: no donation list found.` : "")
+    : `No donation list found in ${skipped.join(", ")}. Use a CauseMatch donations export (.csv or .xlsx).`) + (desk ? ` ${toDesk.name} is on the Draw desk too.` : ""));
   render();
+  return { added, desk };
 }
 
 /* ---------- UI ---------- */
@@ -590,8 +591,7 @@ function shell() {
     el("div", { class: "step-head" },
       el("div", { class: "lab" }, el("h2", { text: "Campaign analysis" })),
       el("span", { class: "muted small", id: "anaWhat" }),
-      el("label", { class: "btn small primary", for: "anaTopFile", title: "Any CauseMatch export. This year's raffle goes to the Draw desk too.", text: "Upload new CauseMatch export" }),
-      (() => { const i = el("input", { type: "file", id: "anaTopFile", multiple: true, accept: ".csv,.xlsx,.xls", hidden: true }); i.addEventListener("change", e => { const f = [...e.target.files]; e.target.value = ""; if (f.length) readFiles(f); }); return i; })()),
+      ),
     el("div", { class: "ana-tabs", role: "tablist", id: "anaTabs" }, TABS.map(([k, label]) =>
       el("button", { type: "button", role: "tab", class: "ana-tab", "aria-selected": String(ST.tab === k), "data-k": k, text: label, onclick: () => { ST.tab = k; try { sessionStorage.setItem("tga-raffle:anaTab", k); } catch {} render(); } }))),
     el("div", { id: "anaBody", class: "ana-body" }));
@@ -1173,6 +1173,8 @@ window.TGAAnalysis = {
     ST.loaded = true; shell(); render();
   },
   shown() { render(); },
+  // the desk's one upload button: every file feeds the analysis, and this year's raffle also loads the Draw desk
+  async upload(files) { if (!ST.loaded) return null; return readFiles(files, { quiet: true }); },
   liveChanged() { ST.dirty = true; if (ST.root && ST.root.offsetParent !== null) render(); },
   reset() { Object.assign(ST, { tables: [], pack: null, packTried: false, model: null, dirty: true, marks: {}, loaded: false, root: null }); DEV_KEY = null; },
   _core: { parseWhen, trimTable, giftsFrom, build, segment, series, anchorDay, launchDay, perkKind, ticketsFor, suggestAsk, kinds, tickets, nameKey, ownerFor, activeStudents, thruText, giftTickets, short, raffleTables, studentLists, contactLine, opportunities },

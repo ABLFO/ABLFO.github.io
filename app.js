@@ -408,6 +408,18 @@ const DESK_HTML = `
     <div class="row" id="modeChips"></div>
   </header>
 
+  <section class="drop upload-bar" id="uploadBar" aria-label="Upload">
+    <div style="display:grid;gap:4px;min-width:0">
+      <strong>Upload a CauseMatch export</strong>
+      <span class="muted small">One upload updates both tabs: this year's raffle loads on the Draw desk, and every file goes into the Campaign analysis. Files stay in this browser.</span>
+      <span class="small" id="upNow"></span>
+    </div>
+    <div class="row">
+      <label class="btn primary" for="fileInput">Upload file</label>
+      <input type="file" id="fileInput" multiple accept=".csv,.xlsx,.xls,.tsv,.txt" hidden>
+    </div>
+  </section>
+
   <nav class="desk-tabs" role="tablist" aria-label="Desk sections">
     <button type="button" role="tab" class="desk-tab" data-tab="draw" aria-selected="true">Draw desk</button>
     <button type="button" role="tab" class="desk-tab" data-tab="analysis" aria-selected="false">Campaign analysis</button>
@@ -424,8 +436,8 @@ const DESK_HTML = `
 
   <section class="step" aria-labelledby="s1">
     <div class="step-head">
-      <div class="lab"><span class="step-no">1</span><h2 id="s1">Load the CauseMatch export</h2></div>
-      <span class="muted small">Your file stays in this browser. Nothing in it is uploaded or shown to viewers.</span>
+      <div class="lab"><span class="step-no">1</span><h2 id="s1">The raffle file</h2></div>
+      <span class="muted small">Upload it with the button at the top of the page, or drop it here. Nothing in it is shown to viewers.</span>
     </div>
     <div class="drop" id="drop">
       <div style="display:grid;gap:4px;min-width:0">
@@ -433,8 +445,6 @@ const DESK_HTML = `
         <span class="muted small" id="fileHint"></span>
       </div>
       <div class="row">
-        <label class="btn primary" for="fileInput">Choose file</label>
-        <input type="file" id="fileInput" accept=".csv,.xlsx,.xls,.tsv,.txt" hidden>
         <button class="btn" id="loadSample" type="button">Use sample data</button>
       </div>
     </div>
@@ -1012,7 +1022,7 @@ function renderPubState() {
 async function refresh() {
   process();
   if (S.selected == null) S.selected = (NIGHTS.find(N => !nightRecord(N.n)) || NIGHTS[7]).n;
-  renderChips(); renderNights(); renderLoad(); renderPackages(); renderLog(); renderPubState();
+  renderChips(); renderNights(); renderLoad(); renderPackages(); renderLog(); renderPubState(); upNow();
   await renderPool();
 }
 function selectNight(n) { S.selected = n; renderNights(); renderPool(); }
@@ -2068,15 +2078,29 @@ async function bootGate() {
   });
   $("gatePw").focus();
 }
+// the one upload: every file goes to the campaign analysis, which also puts this year's raffle on the Draw desk;
+// a file the analysis can't read (or before it opens) goes to the Draw desk as before
+async function uploadFiles(files) {
+  files = files.filter(Boolean); if (!files.length) return;
+  let r = null;
+  if (window.TGAAnalysis && TGAAnalysis.upload) { try { r = await TGAAnalysis.upload(files); } catch { r = null; } }
+  if (!r || !r.added) await readFile(files[0]);
+  upNow();
+}
+function upNow() {
+  const n = $("upNow"); if (!n) return;
+  n.textContent = S.source === "file" && S.fileName ? `On the Draw desk now: ${S.fileName}` : "On the Draw desk now: sample data (practice only)";
+}
 async function bootDesk() {
   document.title = "TGA Raffle Draw Desk";
   setView("desk");
   mount(DESK_HTML);
-  $("fileInput").addEventListener("change", e => { const f = e.target.files[0]; if (f) readFile(f); e.target.value = ""; });
-  const drop = $("drop");
-  ["dragenter", "dragover"].forEach(t => drop.addEventListener(t, e => { e.preventDefault(); drop.classList.add("over"); }));
-  ["dragleave", "drop"].forEach(t => drop.addEventListener(t, e => { e.preventDefault(); drop.classList.remove("over"); }));
-  drop.addEventListener("drop", e => { const f = e.dataTransfer.files[0]; if (f) readFile(f); });
+  $("fileInput").addEventListener("change", e => { const f = [...e.target.files]; e.target.value = ""; uploadFiles(f); });
+  for (const drop of [$("drop"), $("uploadBar")]) {
+    ["dragenter", "dragover"].forEach(t => drop.addEventListener(t, e => { e.preventDefault(); drop.classList.add("over"); }));
+    ["dragleave", "drop"].forEach(t => drop.addEventListener(t, e => { e.preventDefault(); drop.classList.remove("over"); }));
+    drop.addEventListener("drop", e => uploadFiles([...e.dataTransfer.files]));
+  }
   $("loadSample").addEventListener("click", () => { loadTable(sampleData(), "", "sample"); toast("Sample data loaded. Draws are practice only."); });
   $("campaignSel").addEventListener("change", e => { S.campaign = e.target.value; S.selected = null; stashDesk(); refresh(); });
   $("dlWorkbook").addEventListener("click", workbook);

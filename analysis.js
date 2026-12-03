@@ -523,7 +523,8 @@ function liveTable() {
 function model() {
   if (ST.model && !ST.dirty) return ST.model;
   const tables = [...(ST.pack ? ST.pack.tables.map(t => ({ ...t, name: "Site data pack: " + t.name })) : []), ...ST.tables];
-  ST.model = build(tables, liveTable()); ST.dirty = false;
+  // raffles only (Aaron, Dec 2): spring campaign files stay saved but are left out of every view
+  ST.model = build(raffleTables(tables), liveTable()); ST.dirty = false;
   const M = ST.model, raffles = M.camps.filter(c => c.kind === "raffle" && !c.summary);
   if (!ST.cur || !M.campByKey.has(ST.cur)) ST.cur = (raffles[raffles.length - 1] || M.camps[M.camps.length - 1] || {}).key || null;
   const cur = M.campByKey.get(ST.cur);
@@ -744,7 +745,6 @@ const SEGS = [
   ["students", "Each student's people"],
   ["office", "Past donors with no student now"],
   ["lastRaffle", "Gave last time, not yet now"],
-  ["spring", "Gave to the other campaign, not this one"],
   ["lapsed", "Anyone who ever gave, not yet now"],
   ["upgrade", "In for less than last time"],
   ["single", "Bought one prize, could take a package"],
@@ -832,7 +832,7 @@ function viewContact(M, cur) {
   const shown = rows.slice(0, C.show);
   out.push(table(["Name", "Gave before", "Suggested ask", C.seg === "students" ? "Her student, and history" : "Through", "Reach them", "Reached"], shown.map(r => contactRow(r, M)), { tall: true }));
   if (rows.length > shown.length) out.push(el("div", { class: "row" }, el("button", { class: "btn", type: "button", text: `Show ${Math.min(150, rows.length - shown.length)} more of ${num(rows.length - shown.length)}`, onclick: () => { C.show += 150; render(); } })));
-  out.push(el("p", { class: "small muted", text: "Gave before: R is a raffle and S a spring campaign, with the year. Marks are kept on this device only." }));
+  out.push(el("p", { class: "small muted", text: "Gave before: R and the year, so R25 is the 2025 raffle. Marks are kept on this device only." }));
   return out;
 }
 function fmtPhone(p) { const d = p.phone.replace(/\D/g, ""); return p.us && d.length === 10 ? `(${d.slice(0, 3)}) ${d.slice(3, 6)}-${d.slice(6)}` : p.phone; }
@@ -925,13 +925,7 @@ const RAFFLE_RE = /raffle|chanuk|hanuk|illumin/i;
 function raffleTables(tables) {
   return tables.map(t => { const m = detect(t.header); if (m.campaign == null) return null; const rows = t.rows.filter(r => RAFFLE_RE.test(clean(r[m.campaign]))); return rows.length ? { ...t, rows } : null; }).filter(Boolean);
 }
-function rmodel() {
-  const M = model();
-  if (ST.rmodel && ST.rmodelOf === M) return ST.rmodel;
-  const tables = [...(ST.pack ? ST.pack.tables.map(t => ({ ...t, name: "Site data pack: " + t.name })) : []), ...ST.tables];
-  ST.rmodel = build(raffleTables(tables), liveTable()); ST.rmodelOf = M;
-  return ST.rmodel;
-}
+const rmodel = () => model();
 function contactLine(p) {
   const bits = [...(p.phoneList || (p.phone ? [{ phone: p.phone, us: p.us }] : [])).map(fmtPhone), ...(p.emails || (p.email ? [p.email] : []))];
   return bits.length ? bits.join(" · ") : "No phone or email on file";
@@ -967,7 +961,7 @@ function viewLists() {
   if (!L) return el("div", { class: "notice", text: "No raffle data loaded yet." });
   const C = ST.lists || (ST.lists = { student: "" });
   if (C.student && C.student !== "__open" && !L.list.some(x => x.student === C.student)) C.student = "";
-  const out = [el("p", { class: "small muted", text: `Built from the raffles only (${L.prev ? L.prev.label + " and " : ""}${L.cur.label}). Each student gets the people who gave through her before and haven't given through her this year, with every phone and email they used. Copy a list and text or email it to her. Nothing is sent from this page.` })];
+  const out = [el("p", { class: "small muted", text: `From ${L.prev ? L.prev.label + " and " : ""}${L.cur.label}. Each student gets the people who gave through her before and haven't given through her this year, with every phone and email they used. Copy a list and text or email it to her. Nothing is sent from this page.` })];
   const sel = el("select", { "aria-label": "Student", onchange: e => { C.student = e.target.value; render(); } }, el("option", { value: "", text: `All students (${L.list.length})` }), L.list.map(x => el("option", { value: x.student, text: `${x.student} (${x.rows.length})` })), el("option", { value: "__open", text: `Open for the taking (${L.open.rows.length})` }));
   sel.value = C.student;
   out.push(el("div", { class: "row" }, sel, el("button", { class: "btn", type: "button", text: "Copy every list", onclick: () => copy([...L.list.map(x => x.text), L.open.text].join("\n\n------------------------------\n\n"), "All the lists are copied.") })));
@@ -1109,7 +1103,7 @@ function viewData(M) {
     out.push(el("h4", { text: `Worth a look (${num(rv.length)})` }), el("p", { class: "small muted", text: "Close calls the rules made on their own. If one is wrong, tell Claude and the rule gets a fix." }));
     out.push(table(["", "One", "Other", "Why"], rv.slice(0, 300).map(r => el("tr", null, td(label[r.kind]), td(el("span", { class: "small", text: who(r.a, r.ga) })), td(el("span", { class: "small", text: who(r.b, r.gb) })), td(el("span", { class: "small", text: r.why }))))));
   }
-  out.push(el("p", { class: "small muted", text: "Where the files are: the 2023 to 2025 workbook is \"TGA CAMPAIGN DATA 23-25.xlsx\" in Aaron's OneDrive; the spring 2026 and raffle 2025 export is in the TGA finance Drive under TGA Campaigns and Raffles, folder 05; each campaign's export can also be downloaded from CauseMatch." }));
+  out.push(el("p", { class: "small muted", text: "Every view uses the raffles only; spring campaign files stay saved here but are left out of the numbers. Where the files are: the 2023 to 2025 workbook is \"TGA CAMPAIGN DATA 23-25.xlsx\" in Aaron's OneDrive; the spring 2026 and raffle 2025 export is in the TGA finance Drive under TGA Campaigns and Raffles, folder 05; each campaign's export can also be downloaded from CauseMatch." }));
   return out;
 }
 

@@ -583,7 +583,7 @@ async function readFiles(files) {
 
 /* ---------- UI ---------- */
 const toast = msg => ST.ctx && ST.ctx.toast ? ST.ctx.toast(msg) : console.log(msg);
-const TABS = [["today", "How we're doing"], ["contact", "Who to contact"], ["lists", "Student lists"], ["prizes", "Prizes and packages"], ["students", "Students"], ["history", "All campaigns"], ["data", "Data"]];
+const TABS = [["today", "How we're doing"], ["opps", "Opportunities"], ["contact", "Who to contact"], ["lists", "Student lists"], ["prizes", "Prizes and packages"], ["students", "Students"], ["history", "All campaigns"], ["data", "Data"]];
 
 function shell() {
   ST.root.replaceChildren(
@@ -619,7 +619,7 @@ function render() {
   const cur = M.campByKey.get(ST.cur);
   $("anaWhat").textContent = M.gifts.length ? `${num(M.gifts.length)} gifts from ${num(M.people.length)} donors across ${M.camps.length} ${M.camps.length === 1 ? "campaign" : "campaigns"}` : "";
   if (!M.gifts.length && ST.tab !== "data") { body.replaceChildren(empty()); return; }
-  const views = { today: viewToday, contact: viewContact, lists: viewLists, prizes: viewPrizes, students: viewStudents, history: viewHistory, data: viewData };
+  const views = { today: viewToday, opps: viewOpps, contact: viewContact, lists: viewLists, prizes: viewPrizes, students: viewStudents, history: viewHistory, data: viewData };
   try { body.replaceChildren(...[].concat(views[ST.tab](M, cur))); }
   catch (err) { console.error(err); body.replaceChildren(el("div", { class: "notice bad", text: "Something in this view didn't work with the loaded files. The other views still do. Tell Claude what you clicked." })); }
 }
@@ -973,6 +973,60 @@ function viewLists() {
   if (!C.student || C.student === "__open") out.push(card("Open for the taking", `${L.open.rows.length} people no student selling now has`, L.open.text));
   return out;
 }
+// where the money is: students behind last year, last year's biggest donors not back yet, and donors in for less
+function opportunities(M) {
+  const raffles = M.camps.filter(c => c.kind === "raffle" && !c.summary);
+  const cur = raffles[raffles.length - 1], prev = raffles[raffles.length - 2] || null;
+  if (!cur || !prev) return null;
+  const active = activeStudents(cur), owners = segment(M, cur, prev, "students");
+  const S = new Map(), get = s => { if (!S.has(s)) S.set(s, { name: s, cur: 0, prev: 0, prevPeople: new Set(), back: 0, left: 0, leftAmt: 0, selling: active.has(s) }); return S.get(s); };
+  const personOf = new Map(); for (const p of M.people) for (const g of p.gifts) personOf.set(g, p);
+  for (const g of cur.gifts) if (g.student) get(g.student).cur += g.amt;
+  for (const g of prev.gifts) if (g.student) { const e = get(g.student), p = personOf.get(g); e.prev += g.amt; if (p) e.prevPeople.add(p); }
+  for (const e of S.values()) e.back = [...e.prevPeople].filter(p => p.by.has(cur)).length;
+  for (const r of owners) { const e = get(r.owner); e.left++; e.leftAmt += r.pa || 0; }
+  const students = [...S.values()].filter(e => e.prev >= 180 && e.prev > e.cur).map(e => ({ ...e, gap: e.prev - e.cur, prevN: e.prevPeople.size }))
+    .sort((a, b) => b.gap - a.gap);
+  const through = (p, c) => { const b = p.by.get(c); return b ? [...new Set(b.students)] : []; };
+  const big = M.people.filter(p => p.by.has(prev) && !p.by.has(cur)).map(p => {
+    const thru = through(p, prev), owner = ownerFor(p, cur, active);
+    return { p, pa: p.by.get(prev).amt, thru, owner };
+  }).sort((a, b) => b.pa - a.pa);
+  const less = M.people.filter(p => p.by.has(prev) && p.by.has(cur) && p.by.get(cur).amt < p.by.get(prev).amt)
+    .map(p => ({ p, pa: p.by.get(prev).amt, ca: p.by.get(cur).amt, short: p.by.get(prev).amt - p.by.get(cur).amt, thru: through(p, cur) })).sort((a, b) => b.short - a.short);
+  return { cur, prev, students, big, less, bigTotal: sum(big, r => r.pa), lessTotal: sum(less, r => r.short) };
+}
+function viewOpps() {
+  const M = rmodel(), O = opportunities(M);
+  if (!O) return el("div", { class: "notice", text: "This needs this year's raffle and last year's raffle loaded." });
+  const { cur, prev } = O, y0 = prev.year, y1 = cur.year, out = [];
+  const behind = O.students.filter(e => e.selling), idle = O.students.filter(e => !e.selling);
+  out.push(el("div", { class: "stats" },
+    stat(money(sum(O.students, e => e.gap)), `${num(O.students.length)} students are short of their ${y0} totals`),
+    stat(money(O.bigTotal), `from ${num(O.big.length)} ${y0} donors not in yet`),
+    stat(money(O.lessTotal), `short from ${num(O.less.length)} donors in for less than ${y0}`)));
+  const listBtn = e => e.left ? el("button", { class: "btn small", type: "button", text: "Her list", onclick: () => { ST.tab = "lists"; ST.lists = { student: e.name }; render(); } }) : "";
+  const stuTable = rows => table(["Student", `${y0} $`, `${y1} $ so far`, `To match ${y0}`, `${y0} donors`, "Back this year", "Left to ask", ""],
+    rows.map(e => el("tr", null, td(e.name), td(money(e.prev), true), td(e.cur ? money(e.cur) : "–", true), td(money(e.gap), true), td(num(e.prevN), true), td(num(e.back), true), td(num(e.left), true), td(listBtn(e)))));
+  out.push(el("h3", { text: `Students behind their ${y0} total` }));
+  out.push(el("p", { class: "small muted", text: `Selling this year, ordered by how far they are from last year. "Left to ask" is people who gave through her before and haven't given through her yet. A personal goal of getting back to last year's number fits here.` }));
+  out.push(behind.length ? stuTable(behind) : el("p", { class: "muted", text: "Every selling student is at or past last year." }));
+  if (idle.length) {
+    out.push(el("h3", { text: `Raised in ${y0}, not selling in ${y1}` }));
+    out.push(el("p", { class: "small muted", text: "If she's still at TGA, worth a call to her or her family. Until she starts, her people are on the Open for the taking list." }));
+    out.push(stuTable(idle));
+  }
+  const who = r => r.owner ? r.owner : r.thru.length ? `Open (${r.thru.join(", ")} not selling)` : "Open";
+  out.push(el("h3", { text: `Biggest ${y0} donors not in yet` }));
+  out.push(table(["Donor", `${y0} $`, `Gave through in ${y0}`, "Who can reach them", "Contact"],
+    O.big.slice(0, 25).map(r => el("tr", null, td(r.p.name), td(money(r.pa), true), td(r.thru.join(", ") || "no student named"), td(who(r)), td(contactLine(r.p))))));
+  if (O.less.length) {
+    out.push(el("h3", { text: `In for less than ${y0}` }));
+    out.push(table(["Donor", `${y0} $`, `${y1} $`, "Short by", `Through in ${y1}`],
+      O.less.slice(0, 15).map(r => el("tr", null, td(r.p.name), td(money(r.pa), true), td(money(r.ca), true), td(money(r.short), true), td(r.thru.join(", ") || "no student named")))));
+  }
+  return out;
+}
 function viewStudents(M, cur) {
   if (!cur) return empty();
   const prev = M.campByKey.get(ST.cmp), out = [picker()];
@@ -1121,6 +1175,6 @@ window.TGAAnalysis = {
   shown() { render(); },
   liveChanged() { ST.dirty = true; if (ST.root && ST.root.offsetParent !== null) render(); },
   reset() { Object.assign(ST, { tables: [], pack: null, packTried: false, model: null, dirty: true, marks: {}, loaded: false, root: null }); DEV_KEY = null; },
-  _core: { parseWhen, trimTable, giftsFrom, build, segment, series, anchorDay, launchDay, perkKind, ticketsFor, suggestAsk, kinds, tickets, nameKey, ownerFor, activeStudents, thruText, giftTickets, short, raffleTables, studentLists, contactLine },
+  _core: { parseWhen, trimTable, giftsFrom, build, segment, series, anchorDay, launchDay, perkKind, ticketsFor, suggestAsk, kinds, tickets, nameKey, ownerFor, activeStudents, thruText, giftTickets, short, raffleTables, studentLists, contactLine, opportunities },
 };
 })();

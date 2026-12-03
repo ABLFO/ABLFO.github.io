@@ -270,6 +270,10 @@ function build(tables, live) {
     p.email = latest("email")?.email || "";
     p.emails = [...new Set(gs.map(g => g.email).filter(Boolean))];
     const ph = latest("phone"); p.phone = ph ? ph.phone : ""; p.us = ph ? ph.us : true;
+    // every phone number they used, newest first
+    const pm = new Map(); for (const g of [...gs].reverse()) if (g.phone) { const k = g.phone.replace(/\D/g, "").slice(-10); if (!pm.has(k)) pm.set(k, { phone: g.phone, us: g.us }); }
+    p.phoneList = [...pm.values()];
+    p.emails = [...new Set([...gs].reverse().map(g => g.email).filter(Boolean))];
     const loc = latest("city"); p.city = loc ? [loc.city, loc.state].filter(Boolean).join(", ") : "";
     p.students = [...new Set(gs.filter(g => g.student).reverse().map(g => g.student))];
     p.total = sum(gs, g => g.amt);
@@ -578,7 +582,7 @@ async function readFiles(files) {
 
 /* ---------- UI ---------- */
 const toast = msg => ST.ctx && ST.ctx.toast ? ST.ctx.toast(msg) : console.log(msg);
-const TABS = [["today", "How we're doing"], ["contact", "Who to contact"], ["prizes", "Prizes and packages"], ["students", "Students"], ["history", "All campaigns"], ["data", "Data"]];
+const TABS = [["today", "How we're doing"], ["contact", "Who to contact"], ["lists", "Student lists"], ["prizes", "Prizes and packages"], ["students", "Students"], ["history", "All campaigns"], ["data", "Data"]];
 
 function shell() {
   ST.root.replaceChildren(
@@ -614,7 +618,7 @@ function render() {
   const cur = M.campByKey.get(ST.cur);
   $("anaWhat").textContent = M.gifts.length ? `${num(M.gifts.length)} gifts from ${num(M.people.length)} donors across ${M.camps.length} ${M.camps.length === 1 ? "campaign" : "campaigns"}` : "";
   if (!M.gifts.length && ST.tab !== "data") { body.replaceChildren(empty()); return; }
-  const views = { today: viewToday, contact: viewContact, prizes: viewPrizes, students: viewStudents, history: viewHistory, data: viewData };
+  const views = { today: viewToday, contact: viewContact, lists: viewLists, prizes: viewPrizes, students: viewStudents, history: viewHistory, data: viewData };
   try { body.replaceChildren(...[].concat(views[ST.tab](M, cur))); }
   catch (err) { console.error(err); body.replaceChildren(el("div", { class: "notice bad", text: "Something in this view didn't work with the loaded files. The other views still do. Tell Claude what you clicked." })); }
 }
@@ -916,6 +920,65 @@ function viewPrizes(M, cur) {
 
 /* ----- Students ----- */
 function giftTickets(g) { let n = 0; for (const p of g.perks) for (const k of Object.values(ticketsFor(p.title))) n += k * p.qty; return n; }
+/* ----- Student lists: raffles only, one list per student to text or email her ----- */
+const RAFFLE_RE = /raffle|chanuk|hanuk|illumin/i;
+function raffleTables(tables) {
+  return tables.map(t => { const m = detect(t.header); if (m.campaign == null) return null; const rows = t.rows.filter(r => RAFFLE_RE.test(clean(r[m.campaign]))); return rows.length ? { ...t, rows } : null; }).filter(Boolean);
+}
+function rmodel() {
+  const M = model();
+  if (ST.rmodel && ST.rmodelOf === M) return ST.rmodel;
+  const tables = [...(ST.pack ? ST.pack.tables.map(t => ({ ...t, name: "Site data pack: " + t.name })) : []), ...ST.tables];
+  ST.rmodel = build(raffleTables(tables), liveTable()); ST.rmodelOf = M;
+  return ST.rmodel;
+}
+function contactLine(p) {
+  const bits = [...(p.phoneList || (p.phone ? [{ phone: p.phone, us: p.us }] : [])).map(fmtPhone), ...(p.emails || (p.email ? [p.email] : []))];
+  return bits.length ? bits.join(" · ") : "No phone or email on file";
+}
+function gaveLine(p, cur, me) {
+  const past = [...p.by].filter(([c]) => c.i < cur.i).sort((a, b) => b[0].i - a[0].i).map(([c, b]) => `${money(b.amt)} in ${c.year}`);
+  const others = [...p.thru].filter(([s, t]) => s !== me && [...t.camps.keys()].some(c => c.i < cur.i)).map(([s]) => s);
+  const out = [`Gave ${past.join(", ")}` + (me ? "" : others.length ? ` through ${others.join(", ")}` : " with no student named") + "."];
+  if (me && others.length) out.push(`Also gave through ${others.join(", ")}.`);
+  const b = p.by.get(cur);
+  if (b) { const via = [...new Set(b.students)].filter(s => s !== me); out.push(`Already in this year: ${money(b.amt)}${via.length ? " through " + via.join(", ") : ""}.`); }
+  return out.join(" ");
+}
+function studentLists(M) {
+  const raffles = M.camps.filter(c => c.kind === "raffle" && !c.summary);
+  const cur = raffles[raffles.length - 1], prev = raffles[raffles.length - 2] || null;
+  if (!cur) return null;
+  const rank = r => -(r.pa * 3 + r.p.total);
+  const groups = new Map();
+  for (const r of segment(M, cur, prev, "students")) { if (!groups.has(r.owner)) groups.set(r.owner, []); groups.get(r.owner).push(r); }
+  const entry = (r, me) => `${r.p.name}${r.p.names.length ? ` (also as ${r.p.names.slice(0, 2).join(", ")})` : ""}\n${gaveLine(r.p, cur, me)}\n${contactLine(r.p)}`;
+  const list = [...groups].map(([student, rows]) => {
+    rows.sort((a, b) => rank(a) - rank(b));
+    const text = `${student}: your TGA raffle list (${rows.length} ${rows.length === 1 ? "person" : "people"})\nThey gave to the raffle through you before and haven't given through you this year.\n\n` + rows.map((r, i) => `${i + 1}. ${entry(r, student)}`).join("\n\n");
+    return { student, rows, text };
+  }).sort((a, b) => a.student.localeCompare(b.student));
+  const open = segment(M, cur, prev, "office").sort((a, b) => rank(a) - rank(b));
+  const openText = `Raffle donors open for the taking (${open.length} people)\nThey gave to the TGA raffle before and haven't given this year, and no student selling now has them.\n\n` + open.map((r, i) => `${i + 1}. ${entry(r, null)}`).join("\n\n");
+  return { cur, prev, list, open: { rows: open, text: openText } };
+}
+function viewLists() {
+  const M = rmodel(), L = studentLists(M);
+  if (!L) return el("div", { class: "notice", text: "No raffle data loaded yet." });
+  const C = ST.lists || (ST.lists = { student: "" });
+  if (C.student && C.student !== "__open" && !L.list.some(x => x.student === C.student)) C.student = "";
+  const out = [el("p", { class: "small muted", text: `Built from the raffles only (${L.prev ? L.prev.label + " and " : ""}${L.cur.label}). Each student gets the people who gave through her before and haven't given through her this year, with every phone and email they used. Copy a list and text or email it to her. Nothing is sent from this page.` })];
+  const sel = el("select", { "aria-label": "Student", onchange: e => { C.student = e.target.value; render(); } }, el("option", { value: "", text: `All students (${L.list.length})` }), L.list.map(x => el("option", { value: x.student, text: `${x.student} (${x.rows.length})` })), el("option", { value: "__open", text: `Open for the taking (${L.open.rows.length})` }));
+  sel.value = C.student;
+  out.push(el("div", { class: "row" }, sel, el("button", { class: "btn", type: "button", text: "Copy every list", onclick: () => copy([...L.list.map(x => x.text), L.open.text].join("\n\n------------------------------\n\n"), "All the lists are copied.") })));
+  const card = (title, sub, text) => el("div", { class: "ana-list" },
+    el("div", { class: "row" }, el("h3", { text: title }), el("span", { class: "muted small", text: sub }), el("button", { class: "btn small primary", type: "button", text: "Copy text", onclick: () => copy(text, `${title}: copied. Paste it into a text or an email to her.`) })),
+    el("pre", { class: "ana-text", text }));
+  const shown = C.student === "__open" ? [] : L.list.filter(x => !C.student || x.student === C.student);
+  for (const x of shown) out.push(card(x.student, `${x.rows.length} ${x.rows.length === 1 ? "person" : "people"}`, x.text));
+  if (!C.student || C.student === "__open") out.push(card("Open for the taking", `${L.open.rows.length} people no student selling now has`, L.open.text));
+  return out;
+}
 function viewStudents(M, cur) {
   if (!cur) return empty();
   const prev = M.campByKey.get(ST.cmp), out = [picker()];
@@ -974,7 +1037,11 @@ function viewStudents(M, cur) {
     list.sort((a, b) => b.cur - a.cur || b.left - a.left).map(e => el("tr", null,
       td(e.name + (active.has(e.name) ? "" : " (not selling now)")), td(money(e.cur), true), td(num(e.curN), true), ...(hasTix ? [td(num(e.tix), true)] : []), td(num(e.fresh), true), td(num(e.back), true),
       ...(prev ? [td(e.prev ? money(e.prev) : "–", true)] : []), ...(other ? [td(e.other ? money(e.other) : "–", true)] : []), td(num(e.left), true),
-      td(e.left ? el("button", { class: "btn small", type: "button", text: "Her list", onclick: () => { ST.tab = "contact"; ST.contact.seg = "students"; ST.contact.student = e.name; ST.contact.q = ""; ST.contact.show = 150; render(); } }) : "")))));
+      td(e.left ? el("button", { class: "btn small", type: "button", text: "Her list", onclick: () => { ST.tab = "lists"; ST.lists = { student: e.name }; render(); } }) : ""))).concat([(() => {
+      const t = k => sum(list, e => e[k] || 0);
+      return el("tr", { class: "ana-total" }, td("Total, " + num(list.length) + " students"), td(money(t("cur")), true), td(num(t("curN")), true), ...(hasTix ? [td(num(t("tix")), true)] : []), td(num(t("fresh")), true), td(num(t("back")), true),
+        ...(prev ? [td(money(t("prev")), true)] : []), ...(other ? [td(money(t("other")), true)] : []), td(num(t("left")), true), td(""));
+    })()])));
   return out;
 }
 
@@ -1060,6 +1127,6 @@ window.TGAAnalysis = {
   shown() { render(); },
   liveChanged() { ST.dirty = true; if (ST.root && ST.root.offsetParent !== null) render(); },
   reset() { Object.assign(ST, { tables: [], pack: null, packTried: false, model: null, dirty: true, marks: {}, loaded: false, root: null }); DEV_KEY = null; },
-  _core: { parseWhen, trimTable, giftsFrom, build, segment, series, anchorDay, launchDay, perkKind, ticketsFor, suggestAsk, kinds, tickets, nameKey, ownerFor, activeStudents, thruText, giftTickets, short },
+  _core: { parseWhen, trimTable, giftsFrom, build, segment, series, anchorDay, launchDay, perkKind, ticketsFor, suggestAsk, kinds, tickets, nameKey, ownerFor, activeStudents, thruText, giftTickets, short, raffleTables, studentLists, contactLine },
 };
 })();

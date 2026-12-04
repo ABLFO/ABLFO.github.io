@@ -1188,7 +1188,8 @@ function viewHistory(M) {
 /* ----- Data ----- */
 function viewData(M) {
   const out = [];
-  const input = el("input", { type: "file", multiple: true, accept: ".csv,.xlsx,.xls", hidden: true, id: "anaFile" });
+  // no accept filter: some pickers grey out a CauseMatch .csv when one is set; a file that isn't a donation list gets a toast
+  const input = el("input", { type: "file", multiple: true, hidden: true, id: "anaFile" });
   input.addEventListener("change", e => { const f = [...e.target.files]; e.target.value = ""; if (f.length) readFiles(f); });
   const drop = el("div", { class: "drop", id: "anaDrop" },
     el("div", { style: "display:grid;gap:4px;min-width:0" }, el("strong", { text: "Add CauseMatch donation exports" }),

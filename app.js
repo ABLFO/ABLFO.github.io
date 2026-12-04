@@ -416,7 +416,8 @@ const DESK_HTML = `
     </div>
     <div class="row">
       <label class="btn primary" for="fileInput">Upload file</label>
-      <input type="file" id="fileInput" multiple accept=".csv,.xlsx,.xls,.tsv,.txt" hidden>
+      <!-- no accept filter: some pickers grey out a CauseMatch .csv when one is set -->
+      <input type="file" id="fileInput" multiple hidden>
     </div>
   </section>
 
@@ -621,6 +622,8 @@ const FIELDS = [
   { key: "status", label: "Payment status", re: /payment\s*status|^status$/i },
   { key: "date", label: "Purchase date and time", re: /date.*(hh|time)|^date$|created|^date/i },
   { key: "seller", label: "Sold by", re: /sold\s*by|seller|sales\s*person/i },
+  // 2026 exports name the student who sold it under STUDENT NAME and leave SOLD BY NAME empty
+  { key: "student", label: "Student", re: /^student(\s*name)?$/i },
   { key: "ambassador", label: "Ambassador", re: /ambassador/i },
   { key: "privacy", label: "Anonymous / privacy", re: /^privacy$|anonymous/i },
   { key: "id", label: "Transaction ID", re: /^txn\s*id$|(donation|transaction|order|payment|receipt)\s*(id|#|no|number)|^id$/i },
@@ -736,7 +739,7 @@ function process() {
     if (date && (!latest || date > latest)) latest = date;
     if (!date) noDate++;
     const amount = toNumber(get("amount"));
-    const seller = fixName(norm(get("seller")) || norm(get("ambassador")));
+    const seller = fixName(norm(get("seller")) || norm(get("student")) || norm(get("ambassador")));
     const rowId = norm(get("id")) || "row" + (i + 1);
     let parts = splitPackages(get("pkg"), get("qty"), map.qty != null);
     const blank = !parts.length;
@@ -876,7 +879,7 @@ function renderLoad() {
   if (missing.length) notes.append(el("div", { class: "notice bad", text: `Couldn't find a ${missing.join(", ")} column. Pick it under "Columns used from the file" below.` }));
   if (P.otherCampaign) notes.append(el("div", { class: "notice good", text: `${fmt(P.otherCampaign)} rows from other campaigns in this file are left out.` }));
   if (S.map.date == null && S.source !== "sample") notes.append(el("div", { class: "notice warn", text: "No purchase date column was found, so purchases made after a drawing can't be kept out of that night's list." }));
-  if (S.map.seller == null && S.map.ambassador == null && S.source !== "sample") notes.append(el("div", { class: "notice warn", text: "No \"Sold by\" or ambassador column was found, so the seller won't be shown." }));
+  if (S.map.seller == null && S.map.student == null && S.map.ambassador == null && S.source !== "sample") notes.append(el("div", { class: "notice warn", text: "No \"Sold by\" or ambassador column was found, so the seller won't be shown." }));
   if (S.map.status == null && S.source !== "sample") notes.append(el("div", { class: "notice warn", text: "No payment status column was found, so refunds can't be left out automatically. Check CauseMatch for refunds before drawing." }));
 
   const grid = $("mapGrid"); grid.replaceChildren();

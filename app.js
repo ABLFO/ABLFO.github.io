@@ -324,7 +324,7 @@ function renderWatch() {
       el("div", { class: "big", text: PRIZES[latest.prize].name }),
       ok ? el("div", { class: "who", text: latest.name }) : el("div", { class: "who pending", text: "Confirming the winner" }),
       ok ? el("div", { class: "muted", text: `Ticket #${fmt(latest.ticket)} of ${fmt(latest.poolTickets)}${latest.seller ? " · sold by " + latest.seller : ""}` }) : el("div", { class: "muted", text: "The winner's name goes up here as soon as it's confirmed." }),
-      ok && boughtAt(latest.bought) ? el("div", { class: "small muted", text: `Ticket bought ${boughtAt(latest.bought)}` }) : "",
+      ok && boughtAt(latest.bought) ? el("div", { class: "muted", text: `Ticket bought ${boughtAt(latest.bought)}` }) : "",
       nx ? el("div", { class: "small", text: `Up next: Night ${nx.n}, Prize #${nx.prize} ${PRIZES[nx.prize].name}, ${nx.draw}` }) : el("div", { class: "small muted", text: "That was the last prize. Thank you to everyone who took part!" })));
   } else if (nx) {
     box.append(el("div", { class: "pic" }, el("img", { src: `img/prize-${nx.prize}.jpg`, alt: "" })), el("div", { class: "txt" },
@@ -1500,9 +1500,9 @@ function showWinner(rec, fresh = true) {
   if (fresh) { sfxIgnite(); setTimeout(sfxFanfare, 150); requestAnimationFrame(() => { candleSparks(N.n); confetti(); }); $("stage").classList.remove("flash"); void $("stage").offsetWidth; $("stage").classList.add("flash"); }
   $("stCount").textContent = "";
   $("stSub").textContent = `Ticket #${fmt(rec.ticket)} of ${fmt(rec.poolTickets)} · held ${fmt(rec.held)} ${rec.held === 1 ? "ticket" : "tickets"}`;
-  $("stSeller").textContent = rec.seller ? `Sold by ${rec.seller}${rec.pkg ? " · " + rec.pkg : ""}` : (rec.pkg || "");
   const bought = boughtAt(rec.bought);
-  $("stMeta").replaceChildren(rec.practice ? "Practice draw, not recorded · " : "", bought ? `Ticket bought ${bought} · ` : "", "List fingerprint ", el("span", { class: "fp", text: rec.fp }));
+  $("stSeller").textContent = [rec.seller ? `Sold by ${rec.seller}${rec.pkg ? " · " + rec.pkg : ""}` : (rec.pkg || ""), bought ? `bought ${bought}` : ""].filter(Boolean).join(" · ");
+  $("stMeta").replaceChildren(rec.practice ? "Practice draw, not recorded · " : "", "List fingerprint ", el("span", { class: "fp", text: rec.fp }));
   // the controller alone sees how to reach the winner: phone and email from the purchase, never sent to the public screen
   if (stage.operator) {
     const c = winnerContact(rec);

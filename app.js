@@ -778,11 +778,13 @@ function process() {
 }
 
 // Results that count: the page's saved results, plus any kept only in this browser when it couldn't save the page.
-function officialDraws() {
-  if (S.source === "sample") return S.practice;
+function savedDraws() {
   const ids = new Set(officialResults().map(r => r.id));
   return officialResults().concat(S.localDraws.filter(d => !ids.has(d.id)));
 }
+function officialDraws() { return S.source === "sample" ? S.practice : savedDraws(); }
+// The results log and its download always show the saved winners, with or without a file loaded (Aaron, Dec 6)
+function logDraws() { return savedDraws().concat(S.practice).sort((a, b) => a.night - b.night || a.drawnAt.localeCompare(b.drawnAt)); }
 function nightRecord(n) { return officialDraws().filter(d => d.night === n && d.status !== "void").sort((a, b) => b.drawnAt.localeCompare(a.drawnAt))[0]; }
 // The list for a night is frozen the moment its first drawing happens; later sales never change it.
 // practice draws never freeze a list
@@ -993,7 +995,7 @@ function renderPoolTable() {
     rows.length > 400 ? el("tfoot", null, el("tr", null, el("td", { colspan: "5", class: "muted", text: `Showing the first 400. The download has all ${fmt(rows.length)}.` }))) : "");
 }
 function renderLog() {
-  const list = officialDraws().concat(S.source === "sample" ? [] : S.practice).sort((a, b) => a.night - b.night || a.drawnAt.localeCompare(b.drawnAt));
+  const list = logDraws();
   $("logWhere").textContent = "Sent to the live view and kept by the site";
   const t = $("logTable");
   if (!list.length) { t.replaceChildren(el("tbody", null, el("tr", null, el("td", { class: "muted", text: "No drawings yet. Each winner appears here the moment they're drawn, with the winning ticket, who sold it, and the list fingerprint." })))); return; }
@@ -1148,7 +1150,7 @@ async function workbook() {
   await save(`TGA-raffle-tickets-${stamp}.xlsx`, new Blob([out]));
 }
 function resultsAoa() {
-  const list = officialDraws().concat(S.source === "sample" ? [] : S.practice).sort((a, b) => a.night - b.night || a.drawnAt.localeCompare(b.drawnAt));
+  const list = logDraws();
   return [["Night", "Prize", "Winner", "Winning ticket", "Package it came from", "Sold by", "Tickets held", "Tickets in pool", "People in pool", "Fingerprint", "Drawn at", "Status", "Void reason", "Source file"],
     ...list.map(d => [d.night, `#${d.prize} ${PRIZES[d.prize].name}`, d.name, d.ticket, d.pkg || "", d.seller || "", d.held, d.poolTickets, d.poolEntrants, d.fp, d.drawnAt, d.practice ? "practice" : d.status, d.voidReason || "", d.file || ""])];
 }

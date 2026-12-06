@@ -519,3 +519,5 @@ details summary { cursor: pointer; font-weight: 600; font-size: 14px; }
 .upload-bar { margin-bottom: 4px; }
 .ana-today td { background: color-mix(in srgb, var(--gold, #e9c46a) 14%, transparent); }
 td.neg { color: #b42318; }
+/* the winner's phone and email, shown only on the draw controller */
+.st-contact { margin-top: 4px; font-size: 13px; color: var(--stage-ink); opacity: .85; }

@@ -84,6 +84,8 @@ function toast(msg) { const t = $("toast"); t.textContent = msg; t.hidden = fals
 function shortName(n) { const p = norm(n).split(" "); return p.length < 2 ? n : p.slice(0, -1).join(" ") + " " + p[p.length - 1][0] + "."; }
 const when = d => d ? d.toLocaleString("en-US", { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : "";
 const hhmm = d => new Date(d).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
+// when the winning ticket was bought, on Houston time (Aaron, Dec 5: shown small on the public screen)
+const boughtAt = iso => { const d = iso ? new Date(iso) : null; return d && !isNaN(d) ? d.toLocaleString("en-US", { timeZone: "America/Chicago", weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : ""; };
 // SHA-256 in plain JavaScript, for browsers or frames without crypto.subtle
 const K256 = new Uint32Array([0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2]);
 function sha256Bytes(msg) {
@@ -322,6 +324,7 @@ function renderWatch() {
       el("div", { class: "big", text: PRIZES[latest.prize].name }),
       ok ? el("div", { class: "who", text: latest.name }) : el("div", { class: "who pending", text: "Confirming the winner" }),
       ok ? el("div", { class: "muted", text: `Ticket #${fmt(latest.ticket)} of ${fmt(latest.poolTickets)}${latest.seller ? " · sold by " + latest.seller : ""}` }) : el("div", { class: "muted", text: "The winner's name goes up here as soon as it's confirmed." }),
+      ok && boughtAt(latest.bought) ? el("div", { class: "small muted", text: `Ticket bought ${boughtAt(latest.bought)}` }) : "",
       nx ? el("div", { class: "small", text: `Up next: Night ${nx.n}, Prize #${nx.prize} ${PRIZES[nx.prize].name}, ${nx.draw}` }) : el("div", { class: "small muted", text: "That was the last prize. Thank you to everyone who took part!" })));
   } else if (nx) {
     box.append(el("div", { class: "pic" }, el("img", { src: `img/prize-${nx.prize}.jpg`, alt: "" })), el("div", { class: "txt" },
@@ -343,7 +346,8 @@ function renderWatch() {
       el("span", { class: "eyebrow", text: `Night ${N.n} · ${N.draw}` }),
       el("div", { style: "font-family:var(--f-display);font-weight:700", text: `#${N.prize} ${PRIZES[N.prize].name}` }),
       w ? el("div", { class: "winner", text: "Won by " + w.name }) : d ? el("div", { class: "pending", text: "Drawn · confirming the winner" }) : el("div", { class: "pending", text: "Tickets still available" }),
-      w && w.seller ? el("div", { class: "small muted", text: "Sold by " + w.seller }) : ""));
+      w && w.seller ? el("div", { class: "small muted", text: "Sold by " + w.seller }) : "",
+      w && boughtAt(w.bought) ? el("div", { class: "small muted", text: "Bought " + boughtAt(w.bought) }) : ""));
   }));
 }
 function markRehearsal() {
@@ -765,7 +769,8 @@ function process() {
     const e = entrants.get(ekey) || { key: ekey, name: name || "(no name)", email, phone: "", private: false, purchases: [] };
     if (!e.phone) e.phone = norm(get("phone"));
     if (map.privacy != null && isTrue(get("privacy"))) e.private = true;
-    for (const rp of rowPurchases) { const pu = { ...rp, ekey, date, seller, rowId }; e.purchases.push(pu); purchases.push(pu); }
+    const rowPhone = norm(get("phone"));
+    for (const rp of rowPurchases) { const pu = { ...rp, ekey, date, seller, rowId, phone: rowPhone, email }; e.purchases.push(pu); purchases.push(pu); }
     entrants.set(ekey, e);
   });
   const groupList = [...groups.values()].sort((a, b) => (a.rule ? 1 : 0) - (b.rule ? 1 : 0) || (a.blank - b.blank) || b.rows - a.rows);
@@ -796,7 +801,7 @@ async function buildPool(night) {
     for (const pu of e.purchases) {
       const k = pu.tickets[prize] || 0; if (!k) continue;
       if (cutoff && pu.date && pu.date > cutoff) { lateLeftOut += k; continue; }
-      parts.push({ count: k, line: pu.line, seller: pu.seller, date: pu.date, isNew: !!(since && pu.date && pu.date > since) });
+      parts.push({ count: k, line: pu.line, seller: pu.seller, date: pu.date, phone: pu.phone, email: pu.email, isNew: !!(since && pu.date && pu.date > since) });
     }
     if (!parts.length) continue;
     parts.sort((a, b) => (a.date ? +a.date : 0) - (b.date ? +b.date : 0));
@@ -1481,6 +1486,12 @@ function rollTo(rec, revealAt, tickets, rollMs) {
     frame();
   });
 }
+function winnerContact(rec) {
+  if (!S.pool || S.pool.night !== rec.night || !rec.ticket) return null;
+  const hit = ticketOwner(S.pool, rec.ticket);
+  if (!hit || hit.entry.keyHash !== rec.keyHash) return null;
+  return { phone: (hit.part && hit.part.phone) || hit.entry.phone || "", email: (hit.part && hit.part.email) || hit.entry.email || "" };
+}
 function showWinner(rec, fresh = true) {
   const N = NIGHTS[rec.night - 1];
   $("stName").textContent = rec.name; $("stName").className = "st-name won" + (fresh ? " landing" : "");
@@ -1490,7 +1501,13 @@ function showWinner(rec, fresh = true) {
   $("stCount").textContent = "";
   $("stSub").textContent = `Ticket #${fmt(rec.ticket)} of ${fmt(rec.poolTickets)} · held ${fmt(rec.held)} ${rec.held === 1 ? "ticket" : "tickets"}`;
   $("stSeller").textContent = rec.seller ? `Sold by ${rec.seller}${rec.pkg ? " · " + rec.pkg : ""}` : (rec.pkg || "");
-  $("stMeta").replaceChildren(rec.practice ? "Practice draw, not recorded · " : "", "List fingerprint ", el("span", { class: "fp", text: rec.fp }));
+  const bought = boughtAt(rec.bought);
+  $("stMeta").replaceChildren(rec.practice ? "Practice draw, not recorded · " : "", bought ? `Ticket bought ${bought} · ` : "", "List fingerprint ", el("span", { class: "fp", text: rec.fp }));
+  // the controller alone sees how to reach the winner: phone and email from the purchase, never sent to the public screen
+  if (stage.operator) {
+    const c = winnerContact(rec);
+    if (c && (c.phone || c.email)) $("stMeta").append(el("div", { class: "st-contact" }, "Contact (only on this screen): ", [c.phone, c.email].filter(Boolean).join(" · ")));
+  }
   drawMenorah(N.n, N.n);
 }
 // The winner's name lifts off the plaque and settles on the prize picture; the wheel clears and the prize and menorah center.
@@ -1967,7 +1984,7 @@ async function runDraw() {
   const practice = $("stPractice").checked;
   const display = (winner.private || S.flags.short) ? shortName(winner.name) : winner.name;
   const rec = { id: `n${pool.night}-${Date.now().toString(36)}`, night: pool.night, prize: pool.prize, name: display, keyHash: winner.keyHash,
-    ticket, held: winner.count, seller: part.seller || "", pkg: part.line,
+    ticket, held: winner.count, seller: part.seller || "", pkg: part.line, bought: part.date ? part.date.toISOString() : "",
     poolTickets: pool.total, poolEntrants: pool.entries.length, fp: pool.fp, drawnAt: new Date().toISOString(),
     status: "drawn", file: S.source === "sample" ? "sample data" : S.fileName };
   stage.rec = rec;

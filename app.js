@@ -475,6 +475,11 @@ const DESK_HTML = `
     </div>
     <div class="stats" id="loadStats"></div>
     <div id="loadNotices" style="display:grid;gap:8px"></div>
+    <details id="upDetails">
+      <summary>Uploads saved in this browser</summary>
+      <p class="muted small" style="margin-top:6px">Each upload's fingerprint is kept here, newest first: when it was uploaded, its rows and tickets, its newest purchase and a hash of the file. The file itself is not kept. Each drawing records the fingerprint of the file it used.</p>
+      <div class="table-wrap"><table id="upTable"></table></div>
+    </details>
     <details id="mapDetails">
       <summary>Columns used from the file</summary>
       <p class="muted small" style="margin-top:6px">These are picked automatically from the column headings. Change one only if it picked the wrong column.</p>
@@ -716,7 +721,7 @@ const isTrue = v => /^(true|yes|1|y|anonymous)$/i.test(norm(v));
 
 /* ---------- Desk state ---------- */
 const S = {
-  source: "sample", fileName: "", header: [], rows: [], map: {}, campaign: null,
+  source: "sample", fileName: "", upload: null, header: [], rows: [], map: {}, campaign: null,
   overrides: store.get("overrides", {}),
   selected: null, localDraws: store.get("localDraws", []), practice: [],
   processed: null, pool: null, keyHash: new Map(),
@@ -724,7 +729,7 @@ const S = {
 };
 function stashDesk() {
   if (S.source === "sample") { session.del("desk"); session.set("sampleFlags", S.flags); return true; }
-  const ok = session.set("desk", { header: S.header, rows: S.rows, map: S.map, campaign: S.campaign, fileName: S.fileName, selected: S.selected, flags: S.flags });
+  const ok = session.set("desk", { header: S.header, rows: S.rows, map: S.map, campaign: S.campaign, fileName: S.fileName, upload: S.upload || null, selected: S.selected, flags: S.flags });
   if (!ok) toast("This file is too big to keep through the page reload. Load it again after the drawing if you need it.");
   return ok;
 }
@@ -808,6 +813,12 @@ function officialDraws() { return S.source === "sample" ? S.practice : savedDraw
 // The results log and its download always show the saved winners, with or without a file loaded (Aaron, Dec 6)
 function logDraws() { return savedDraws().concat(S.practice).sort((a, b) => a.night - b.night || a.drawnAt.localeCompare(b.drawnAt)); }
 function nightRecord(n) { return officialDraws().filter(d => d.night === n && d.status !== "void").sort((a, b) => b.drawnAt.localeCompare(a.drawnAt))[0]; }
+// The night cards show the saved winner even when no file is loaded (sample mode), so the desk never reads
+// "Selected" or "Not drawn yet" for a night that has a winner (Aaron, Dec 8). Practice draws show only where nothing is saved.
+function cardRecord(n) {
+  const saved = savedDraws().filter(d => d.night === n && d.status !== "void").sort((a, b) => b.drawnAt.localeCompare(a.drawnAt))[0];
+  return saved || (S.source === "sample" ? nightRecord(n) : null);
+}
 // The list for a night is frozen the moment its first drawing happens; later sales never change it.
 // practice draws never freeze a list
 function closeTime(n) { const t = officialDraws().filter(d => d.night === n && !d.practice).map(d => d.drawnAt).sort()[0]; return t ? new Date(t) : null; }
@@ -868,7 +879,7 @@ function renderChips() {
 function renderNights() {
   const box = $("nights"); box.replaceChildren();
   for (const N of NIGHTS) {
-    const rec = nightRecord(N.n);
+    const rec = cardRecord(N.n);
     const flames = el("span", { class: "flames", "aria-hidden": "true" }, ...Array.from({ length: 8 }, (_, i) => el("i", { class: i < N.n ? "on" : "" })));
     const ok = rec && rec.confirmed;
     box.append(el("button", { class: "night", type: "button", "aria-pressed": String(S.selected === N.n), onclick: () => selectNight(N.n) },
@@ -1020,23 +1031,79 @@ function renderPoolTable() {
       el("td", { class: "small", text: [...new Set(e.parts.map(p => p.seller).filter(Boolean))].join(", ") || "–" })))),
     rows.length > 400 ? el("tfoot", null, el("tr", null, el("td", { colspan: "5", class: "muted", text: `Showing the first 400. The download has all ${fmt(rows.length)}.` }))) : "");
 }
+function renderUploads() {
+  const t = $("upTable"); if (!t) return;
+  const ups = uploadHistory();
+  if (!ups.length) { t.replaceChildren(el("tbody", null, el("tr", null, el("td", { class: "muted", text: "No uploads in this browser yet." })))); return; }
+  const used = new Map();
+  for (const d of savedDraws()) if (d.fileInfo && d.fileInfo.hash && !d.practice && d.status !== "void") (used.get(d.fileInfo.hash) || used.set(d.fileInfo.hash, []).get(d.fileInfo.hash)).push("Night " + d.night);
+  const cur = S.source === "file" && S.upload ? S.upload : null;
+  t.replaceChildren(
+    el("thead", null, el("tr", null, ...["Uploaded", "File", "Rows", "Tickets", "Newest purchase", "Hash", "Used for"].map((h, i) => el("th", { class: i === 2 || i === 3 ? "r" : "", text: h })))),
+    el("tbody", null, ...ups.map(u => el("tr", null,
+      el("td", { class: "small", text: when(new Date(u.at)) }),
+      el("td", { class: "small" }, u.name, cur && cur.hash === u.hash && cur.at === u.at ? el("span", { class: "chip live", style: "margin-left:6px", text: "On the desk now" }) : ""),
+      el("td", { class: "r", text: fmt(u.rows || 0) }), el("td", { class: "r", text: fmt(u.tickets || 0) }),
+      el("td", { class: "small", text: u.newest ? when(new Date(u.newest)) : "–" }),
+      el("td", { class: "mono small", text: u.hash }),
+      el("td", { class: "small", text: (used.get(u.hash) || []).join(", ") || "–" })))));
+}
+// The buyer behind each saved winner, looked up in the file loaded in this browser. Organizer only: it is shown
+// on this desk and never sent anywhere. Winners drawn before Dec 8 were keyed by email alone, so a shared email
+// can match several buyers; the seller on the record then picks the one it was (Aaron, Dec 8).
+async function logBuyers(list) {
+  const out = new Map();
+  if (S.source !== "file" || !S.processed) return out;
+  const byHash = new Map();
+  for (const e of S.processed.entrants) for (const k of new Set([e.key, e.email].filter(Boolean))) {
+    const h = await hashKey(k); (byHash.get(h) || byHash.set(h, []).get(h)).push(e);
+  }
+  const low = v => norm(v).toLowerCase();
+  for (const d of list) {
+    if (d.practice || d.status === "void" || !d.keyHash) continue;
+    let m = [...new Set(byHash.get(d.keyHash) || [])].filter(e => e.purchases.some(p => p.tickets && p.tickets[d.prize]));
+    if (m.length > 1 && d.seller) {
+      const bySeller = m.filter(e => e.purchases.some(p => (p.tickets && p.tickets[d.prize]) && low(p.seller) === low(d.seller)));
+      if (bySeller.length) m = bySeller;
+    }
+    if (m.length) out.set(d.id, m.map(e => {
+      const pu = e.purchases.filter(p => p.tickets && p.tickets[d.prize]);
+      const phone = (pu.find(p => p.phone) || {}).phone || e.phone || "";
+      const txns = [...new Set(pu.map(p => p.rowId).filter(id => id && !/^row\d+$/.test(id)))];
+      return [e.name, phone, e.email, txns.length ? "TXN " + txns.join(", ") : ""].filter(Boolean).join(" · ");
+    }));
+  }
+  return out;
+}
+let logSeq = 0;
+// a drawing that a later drawing for the same night replaced (the later one is the winner)
+const replaced = d => !d.practice && d.status !== "void" && savedDraws().some(o => o.night === d.night && !o.practice && o.status !== "void" && o.drawnAt > d.drawnAt);
 function renderLog() {
   const list = logDraws();
   $("logWhere").textContent = "Sent to the live view and kept by the site";
   const t = $("logTable");
   if (!list.length) { t.replaceChildren(el("tbody", null, el("tr", null, el("td", { class: "muted", text: "No drawings yet. Each winner appears here the moment they're drawn, with the winning ticket, who sold it, and the list fingerprint." })))); return; }
   t.replaceChildren(
-    el("thead", null, el("tr", null, ...["Night", "Prize", "Winner", "Ticket", "Sold by", "Pool", "Fingerprint", "Drawn", "", "Share"].map((h, i) => el("th", { class: i === 3 || i === 5 ? "r" : "", text: h })))),
+    el("thead", null, el("tr", null, ...["Night", "Prize", "Winner", "Ticket", "Sold by", "Pool", "Fingerprint", "File used", "Drawn", "", "Share"].map((h, i) => el("th", { class: i === 3 || i === 5 ? "r" : "", text: h })))),
     el("tbody", null, ...list.map(d => el("tr", { class: d.status === "void" ? "void" : "" },
       el("td", { text: d.night }), el("td", { text: `#${d.prize} ${PRIZES[d.prize].name}` }),
-      el("td", { text: d.name }),
+      el("td", null, el("div", { text: d.name }), el("div", { class: "muted small log-buyer", "data-id": d.id })),
       el("td", { class: "r mono", text: `#${fmt(d.ticket)}` }),
       el("td", null, d.seller || "–", d.pkg ? el("div", { class: "muted small", text: d.pkg }) : null),
       el("td", { class: "r", text: fmt(d.poolTickets) }),
       el("td", { class: "mono small", text: d.fp }),
+      el("td", { class: "small" }, el("div", { text: d.file || "–" }), d.fileInfo ? el("div", { class: "muted small", text: fileLine(d.fileInfo) }) : ""),
       el("td", { class: "small", text: new Date(d.drawnAt).toLocaleString("en-US", { dateStyle: "short", timeStyle: "short" }) }),
-      el("td", { class: "keep" }, d.practice ? el("span", { class: "chip practice", text: "Practice" }) : d.status === "void" ? el("span", { class: "chip bad", text: "Void: " + (d.voidReason || "") }) : d.localOnly ? el("span", { class: "chip warn", text: "This browser only" }) : el("span", { class: "chip live", text: "Official" })),
+      el("td", { class: "keep" }, d.practice ? el("span", { class: "chip practice", text: "Practice" }) : d.status === "void" ? el("span", { class: "chip bad", text: "Void: " + (d.voidReason || "") }) : d.localOnly ? el("span", { class: "chip warn", text: "This browser only" }) : replaced(d) ? el("span", { class: "chip warn", text: "Replaced by a later draw" }) : el("span", { class: "chip live", text: "Official" })),
       el("td", { class: "keep" }, d.status === "void" ? "" : el("div", { class: "row", style: "gap:6px;flex-wrap:nowrap" }, ...logShare(d)))))));
+  const seq = ++logSeq;
+  logBuyers(list).then(map => {
+    if (seq !== logSeq) return;
+    for (const cell of t.querySelectorAll(".log-buyer")) {
+      const b = map.get(cell.dataset.id);
+      cell.textContent = b ? (b.length > 1 ? `${b.length} buyers share this email: ` : "Buyer (this desk only): ") + b.join(" | ") : (S.source === "file" ? "Buyer not in the loaded file" : "Load the file to see the buyer");
+    }
+  }).catch(() => {});
 }
 function logShare(d) {
   const pic = el("button", { class: "btn small", type: "button", text: "Picture" });
@@ -1057,8 +1124,8 @@ function renderPubState() {
 
 async function refresh() {
   process();
-  if (S.selected == null) S.selected = (NIGHTS.find(N => !nightRecord(N.n)) || NIGHTS[7]).n;
-  renderChips(); renderNights(); renderLoad(); renderPackages(); renderLog(); renderPubState(); upNow();
+  if (S.selected == null) S.selected = (NIGHTS.find(N => !cardRecord(N.n) || cardRecord(N.n).practice) || NIGHTS[7]).n;
+  renderChips(); renderNights(); renderLoad(); renderPackages(); renderLog(); renderUploads(); renderPubState(); upNow();
   await renderPool();
 }
 function selectNight(n) { S.selected = n; renderNights(); renderPool(); }
@@ -1076,10 +1143,31 @@ function loadTable(aoa, name, source, keepSelected) {
   stashDesk();
   return refresh().then(v => { window.TGAAnalysis && TGAAnalysis.liveChanged(); return v; });
 }
+// Each upload's fingerprint (never the file): name, when it was uploaded, rows, purchases counted, tickets,
+// newest purchase and a hash of the file's bytes. The last 20 are kept in this browser, and each drawing records
+// the fingerprint of the file it used, so anyone can check afterwards that the newest file was used (Aaron, Dec 8).
+const UPLOAD_KEEP = 20;
+async function hashBytes(buf) {
+  const bytes = new Uint8Array(buf);
+  let h = null;
+  if (hasSubtle()) { try { h = hex(await crypto.subtle.digest("SHA-256", bytes)); } catch {} }
+  return (h || hex(sha256Bytes(bytes))).slice(0, 12).toUpperCase();
+}
+function uploadHistory() { return store.get("uploads", []); }
+function recordUpload(info) {
+  const list = uploadHistory().filter(u => !(u.hash === info.hash && u.at === info.at));
+  list.unshift(info); store.set("uploads", list.slice(0, UPLOAD_KEEP));
+}
+function ticketTotal() {
+  if (!S.processed) return 0;
+  return S.processed.purchases.reduce((s, p) => s + Object.values(p.tickets || {}).reduce((a, b) => a + (+b || 0), 0), 0);
+}
+const fileLine = f => f ? [f.at ? "uploaded " + when(new Date(f.at)) : "", f.rows != null ? fmt(f.rows) + " rows" : "", f.tickets ? fmt(f.tickets) + " tickets" : "", f.newest ? "newest purchase " + when(new Date(f.newest)) : "", f.hash ? "#" + f.hash : ""].filter(Boolean).join(" · ") : "";
 async function readFile(file) {
   if (!window.XLSX) { toast("The spreadsheet reader didn't load. Check the connection and reload the page."); return; }
   try {
     const buf = await file.arrayBuffer();
+    const hash = await hashBytes(buf);
     const wb = XLSX.read(buf, { type: "array", raw: true, cellDates: true });
     let best = null;
     for (const n of wb.SheetNames) {
@@ -1089,7 +1177,11 @@ async function readFile(file) {
     if (!best || best.aoa.length < 2) { toast("That file has no rows to read."); return; }
     // dates from Excel become text so they survive the page reload after each drawing
     const aoa = best.aoa.map(r => r.map(c => c instanceof Date ? c.toISOString() : c));
+    S.upload = { name: file.name, at: new Date().toISOString(), hash };
     await loadTable(aoa, file.name, "file");
+    const P = S.processed;
+    Object.assign(S.upload, { rows: S.rows.length, purchases: P ? P.counted : 0, tickets: ticketTotal(), newest: P && P.latest ? P.latest.toISOString() : "" });
+    recordUpload({ ...S.upload }); stashDesk(); renderUploads();
     toast(`Loaded ${file.name}`);
   } catch (err) { toast("Couldn't read that file. Save it from CauseMatch as .xlsx or .csv and try again."); }
 }
@@ -1177,8 +1269,8 @@ async function workbook() {
 }
 function resultsAoa() {
   const list = logDraws();
-  return [["Night", "Prize", "Winner", "Winning ticket", "Package it came from", "Sold by", "Tickets held", "Tickets in pool", "People in pool", "Fingerprint", "Drawn at", "Status", "Void reason", "Source file"],
-    ...list.map(d => [d.night, `#${d.prize} ${PRIZES[d.prize].name}`, d.name, d.ticket, d.pkg || "", d.seller || "", d.held, d.poolTickets, d.poolEntrants, d.fp, d.drawnAt, d.practice ? "practice" : d.status, d.voidReason || "", d.file || ""])];
+  return [["Night", "Prize", "Winner", "Winning ticket", "Package it came from", "Sold by", "Tickets held", "Tickets in pool", "People in pool", "Fingerprint", "Drawn at", "Status", "Void reason", "Source file", "File uploaded at", "File rows", "File tickets", "File newest purchase", "File hash"],
+    ...list.map(d => [d.night, `#${d.prize} ${PRIZES[d.prize].name}`, d.name, d.ticket, d.pkg || "", d.seller || "", d.held, d.poolTickets, d.poolEntrants, d.fp, d.drawnAt, d.practice ? "practice" : d.status, d.voidReason || "", d.file || "", d.fileInfo ? d.fileInfo.at : "", d.fileInfo ? d.fileInfo.rows : "", d.fileInfo ? d.fileInfo.tickets : "", d.fileInfo ? d.fileInfo.newest : "", d.fileInfo ? d.fileInfo.hash : ""])];
 }
 
 /* ===================================================================
@@ -2017,7 +2109,9 @@ async function runDraw() {
   const rec = { id: `n${pool.night}-${Date.now().toString(36)}`, night: pool.night, prize: pool.prize, name: display, keyHash: winner.keyHash,
     ticket, held: winner.count, seller: part.seller || "", pkg: part.line, bought: part.date ? part.date.toISOString() : "",
     poolTickets: pool.total, poolEntrants: pool.entries.length, fp: pool.fp, drawnAt: new Date().toISOString(),
-    status: "drawn", file: S.source === "sample" ? "sample data" : S.fileName };
+    status: "drawn", file: S.source === "sample" ? "sample data" : S.fileName,
+    // the fingerprint of the file this drawing used (no names, emails or phones)
+    fileInfo: S.source === "file" && S.upload ? { at: S.upload.at, rows: S.upload.rows, tickets: S.upload.tickets, newest: S.upload.newest, hash: S.upload.hash } : null };
   stage.rec = rec;
   // names as shown on screen (never emails or phones), each with its number of tickets
   const showName = e => displayName(e);
@@ -2140,7 +2234,7 @@ async function uploadFiles(files) {
 }
 function upNow() {
   const n = $("upNow"); if (!n) return;
-  n.textContent = S.source === "file" && S.fileName ? `On the Draw desk now: ${S.fileName}` : "On the Draw desk now: sample data (practice only)";
+  n.textContent = S.source === "file" && S.fileName ? `On the Draw desk now: ${S.fileName}${S.upload && S.upload.name === S.fileName ? " · " + fileLine(S.upload) : ""}` : "On the Draw desk now: sample data (practice only)";
 }
 async function bootDesk() {
   document.title = "TGA Raffle Draw Desk";
@@ -2189,7 +2283,7 @@ async function bootDesk() {
   // Bring back the file and settings from before the page reloaded
   const saved = session.get("desk", null);
   if (saved && saved.rows && saved.rows.length) {
-    Object.assign(S, { header: saved.header, rows: saved.rows, map: saved.map, campaign: saved.campaign, fileName: saved.fileName, source: "file", selected: saved.selected });
+    Object.assign(S, { header: saved.header, rows: saved.rows, map: saved.map, campaign: saved.campaign, fileName: saved.fileName, upload: saved.upload || null, source: "file", selected: saved.selected });
     Object.assign(S.flags, saved.flags || {});
     $("oneWin").checked = S.flags.oneWin;
     await refresh();

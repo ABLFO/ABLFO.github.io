@@ -81,12 +81,13 @@ const session = {
 };
 let toastT;
 function toast(msg) { const t = $("toast"); t.textContent = msg; t.hidden = false; clearTimeout(toastT); toastT = setTimeout(() => t.hidden = true, 3800); }
-// The name shown on public screens. A buyer who typed "anonymous" (or left the name blank) shows as Anonymous;
-// one who ticked privacy, or short-name mode, shows first name and last initial.
+// The name shown on public screens. A buyer who ticked privacy or wrote "anonymous" (or short-name mode)
+// shows first name and last initial; only a buyer with no real name at all shows as Anonymous.
 function displayName(e) {
   const n = norm(e.name);
-  if (!n || n === "(no name)" || /anonym/i.test(n)) return "Anonymous";
-  return (e.private || S.flags.short) ? shortName(n) : n;
+  const real = n === "(no name)" ? "" : norm(n.replace(/anonym\w*/gi, " ").replace(/[^\p{L}\s'’.-]/gu, ""));
+  if (!/\p{L}/u.test(real)) return "Anonymous";
+  return (e.private || S.flags.short || /anonym/i.test(n)) ? shortName(real) : n;
 }
 function shortName(n) { const p = norm(n).split(" "); return p.length < 2 ? n : p.slice(0, -1).join(" ") + " " + p[p.length - 1][0] + "."; }
 const when = d => d ? d.toLocaleString("en-US", { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : "";
@@ -645,6 +646,8 @@ const FIELDS = [
   { key: "student", label: "Student", re: /^student(\s*name)?$/i },
   { key: "ambassador", label: "Ambassador", re: /ambassador/i },
   { key: "privacy", label: "Anonymous / privacy", re: /^privacy$|anonymous/i },
+  // the name the donor asked to be shown on the donation page; "anonymous" there counts as the privacy box
+  { key: "display", label: "Display name", re: /display\s*name/i },
   { key: "id", label: "Transaction ID", re: /^txn\s*id$|(donation|transaction|order|payment|receipt)\s*(id|#|no|number)|^id$/i },
 ];
 const AVOID = /team|dedicat|honou?r|memory|display|card|referr|fundrais|comment|message|note|address|city|zip|country|^state|gift\s*aid|utm|stripe|fee|pledge|exchange|subscription|installment/i;
@@ -670,7 +673,7 @@ function detectColumns(header) {
         if (best >= 0 || used.has(i)) return;
         const hh = norm(h);
         if (!hh || !alt.test(hh)) return;
-        if (AVOID.test(hh) && !["seller", "ambassador"].includes(f.key)) return;
+        if (AVOID.test(hh) && !["seller", "ambassador", "display"].includes(f.key)) return;
         if (f.key === "amount" && /id$|date|number|#|count|ticket|perk|fee|tip|net/i.test(hh)) return;
         if (f.key === "pkg" && /id$|date|count|qty|quantity|number|amount|discount/i.test(hh)) return;
         if (f.key === "date" && /update|birth|pledge|due|reminder|batch/i.test(hh)) return;
@@ -786,6 +789,8 @@ function process() {
     const e = entrants.get(ekey) || { key: ekey, name: name || "(no name)", email, phone: "", private: false, purchases: [] };
     if (!e.phone) e.phone = norm(get("phone"));
     if (map.privacy != null && isTrue(get("privacy"))) e.private = true;
+    // a donor who wrote "anonymous" as their name or display name is treated like the privacy box (Aaron, Dec 8)
+    if (/anonym/i.test(name) || (map.display != null && /anonym/i.test(norm(get("display"))))) e.private = true;
     const rowPhone = norm(get("phone"));
     for (const rp of rowPurchases) { const pu = { ...rp, ekey, date, seller, rowId, phone: rowPhone, email }; e.purchases.push(pu); purchases.push(pu); }
     entrants.set(ekey, e);

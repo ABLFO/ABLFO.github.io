@@ -215,6 +215,14 @@ function fitNames(names) {
   while (list.length > 5 && encUtf8(JSON.stringify(list)).length > 3300) list.splice(randomBelow(list.length), 1);
   return list;
 }
+// Corrections Aaron made to a drawn result after the drawing, applied to the saved results as they load (Dec 8).
+// Night 4 (Prize #5 Grill Master): the winner stands as drawn, Chaya D.; the seller is Chani Friedman.
+const CORRECTIONS = [{ night: 4, name: "Chaya D.", set: { seller: "Chani Friedman" } }];
+function applyCorrections(results) {
+  for (const r of results) for (const c of CORRECTIONS)
+    if (r.night === c.night && r.name === c.name && !r.practice && r.status !== "void") Object.assign(r, c.set);
+  return results;
+}
 const listeners = new Set();
 async function ingest(body) {
   const p = await readSigned(body);
@@ -226,7 +234,7 @@ async function ingest(body) {
     return;
   }
   if (p.kind === "state" && p.ver > (STATE.ver || 0)) {
-    STATE = { ver: p.ver, results: p.results || [], live: p.live || null };
+    STATE = { ver: p.ver, results: applyCorrections(p.results || []), live: p.live || null };
     store.set("lastState", body);
     listeners.forEach(fn => { try { fn(); } catch {} });
   }

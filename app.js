@@ -81,6 +81,13 @@ const session = {
 };
 let toastT;
 function toast(msg) { const t = $("toast"); t.textContent = msg; t.hidden = false; clearTimeout(toastT); toastT = setTimeout(() => t.hidden = true, 3800); }
+// The name shown on public screens. A buyer who typed "anonymous" (or left the name blank) shows as Anonymous;
+// one who ticked privacy, or short-name mode, shows first name and last initial.
+function displayName(e) {
+  const n = norm(e.name);
+  if (!n || n === "(no name)" || /anonym/i.test(n)) return "Anonymous";
+  return (e.private || S.flags.short) ? shortName(n) : n;
+}
 function shortName(n) { const p = norm(n).split(" "); return p.length < 2 ? n : p.slice(0, -1).join(" ") + " " + p[p.length - 1][0] + "."; }
 const when = d => d ? d.toLocaleString("en-US", { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : "";
 const hhmm = d => new Date(d).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
@@ -773,7 +780,9 @@ function process() {
     }
     if (!rowPurchases.length) return;
     counted++;
-    const ekey = email || ("name:" + name.toLowerCase()) || ("row:" + i);
+    // A buyer is one name at one email. CauseMatch gives offline (cash/check) sales the email of whoever
+    // entered them, so one email can carry several families: each name stays its own buyer (Dec 8).
+    const ekey = name ? (email ? email + "|" : "name:") + name.toLowerCase() : (email || "row:" + i);
     const e = entrants.get(ekey) || { key: ekey, name: name || "(no name)", email, phone: "", private: false, purchases: [] };
     if (!e.phone) e.phone = norm(get("phone"));
     if (map.privacy != null && isTrue(get("privacy"))) e.private = true;
@@ -811,7 +820,7 @@ async function buildPool(night) {
     for (const pu of e.purchases) {
       const k = pu.tickets[prize] || 0; if (!k) continue;
       if (cutoff && pu.date && pu.date > cutoff) { lateLeftOut += k; continue; }
-      parts.push({ count: k, line: pu.line, seller: pu.seller, date: pu.date, phone: pu.phone, email: pu.email, isNew: !!(since && pu.date && pu.date > since) });
+      parts.push({ count: k, line: pu.line, seller: pu.seller, date: pu.date, phone: pu.phone, email: pu.email, rowId: pu.rowId, isNew: !!(since && pu.date && pu.date > since) });
     }
     if (!parts.length) continue;
     parts.sort((a, b) => (a.date ? +a.date : 0) - (b.date ? +b.date : 0));
@@ -972,6 +981,10 @@ async function renderPool() {
     el("div", { class: "stat" }, el("b", { class: "mono", style: "font-size:15px;padding-top:6px", text: pool.fp }), el("span", { text: "list fingerprint" })),
   );
   const notes = $("poolNotices"); notes.replaceChildren();
+  const byEmail = new Map();
+  for (const e of pool.entries) if (e.email) byEmail.set(e.email, (byEmail.get(e.email) || 0) + 1);
+  const shared = [...byEmail.values()].filter(n => n > 1);
+  if (shared.length) notes.append(el("div", { class: "notice", text: `${fmt(shared.length)} ${shared.length === 1 ? "email is" : "emails are"} used by more than one buyer name (often office cash and check sales). Each name is counted as its own buyer, with its own tickets.` }));
   if (pool.cutoff) notes.append(el("div", { class: "notice good", text: `This list was frozen when the prize was drawn (${when(pool.cutoff)}). ${pool.lateLeftOut ? fmt(pool.lateLeftOut) + " tickets bought after that are left out of it." : "Later purchases don't change it."}` }));
   else if (pool.since) notes.append(el("div", { class: "notice new", text: `Purchases since the last drawing (${when(pool.since)}) are marked New. They count for this prize and every prize still to come.` }));
   const drawn = nightRecord(S.selected);
@@ -1500,7 +1513,8 @@ function winnerContact(rec) {
   if (!S.pool || S.pool.night !== rec.night || !rec.ticket) return null;
   const hit = ticketOwner(S.pool, rec.ticket);
   if (!hit || hit.entry.keyHash !== rec.keyHash) return null;
-  return { phone: (hit.part && hit.part.phone) || hit.entry.phone || "", email: (hit.part && hit.part.email) || hit.entry.email || "" };
+  return { phone: (hit.part && hit.part.phone) || hit.entry.phone || "", email: (hit.part && hit.part.email) || hit.entry.email || "",
+    buyer: hit.entry.name || "", txn: (hit.part && hit.part.rowId) || "" };
 }
 function showWinner(rec, fresh = true) {
   const N = NIGHTS[rec.night - 1];
@@ -1517,6 +1531,8 @@ function showWinner(rec, fresh = true) {
   if (stage.operator) {
     const c = winnerContact(rec);
     if (c && (c.phone || c.email)) $("stMeta").append(el("div", { class: "st-contact" }, "Contact (only on this screen): ", [c.phone, c.email].filter(Boolean).join(" · ")));
+    // check the winning row against CauseMatch before confirming
+    if (c && (c.buyer || c.txn)) $("stMeta").append(el("div", { class: "st-contact" }, "Buyer in CauseMatch: ", [c.buyer, c.txn && !/^row\d+$/.test(c.txn) ? "TXN " + c.txn : ""].filter(Boolean).join(" · ")));
   }
   drawMenorah(N.n, N.n);
 }
@@ -1901,14 +1917,14 @@ async function namesForNight(night) {
   if (stage.rec && stage.rec.night === night && stage.names && stage.names.length) return stage.names;
   if (!S.processed || S.source === "sample" && !S.practice.length) return [];
   const pool = await buildPool(night);
-  return [...new Set(pool.entries.map(e => (e.private || S.flags.short) ? shortName(e.name) : e.name))];
+  return [...new Set(pool.entries.map(e => displayName(e)))];
 }
 
 /* ---------- Operator side of the stage ---------- */
 function openStageReady() {
   const N = NIGHTS[S.selected - 1];
   stageFrame(N.n, { operator: true, subtitle: `${fmt(S.pool.total)} tickets · ${fmt(S.pool.entries.length)} people` });
-  wheelFrom(S.pool.total, ticketsFromPool(S.pool, e => (e.private || S.flags.short) ? shortName(e.name) : e.name), N.n);
+  wheelFrom(S.pool.total, ticketsFromPool(S.pool, e => displayName(e)), N.n);
   $("stPractice").checked = S.source === "sample"; $("stPractice").disabled = S.source === "sample";
   $("stShort").checked = S.flags.short;
   $("stShow").checked = S.flags.showPractice;
@@ -1925,7 +1941,7 @@ async function openStage() {
   const rehearsal = S.source === "sample";
   if ((!rehearsal || S.flags.showPractice) && SIGNER) {
     const night = S.selected, pool = S.pool;
-    const showName = e => (e.private || S.flags.short) ? shortName(e.name) : e.name;
+    const showName = e => displayName(e);
     const entries = { names: pool.entries.map(showName), counts: pool.entries.map(e => e.count) };
     const id = `ready-n${night}-${Date.now().toString(36)}`;
     const r = await publishState(s => { s.live = { phase: "ready", night, id, total: pool.total, at: Date.now(), entries, practice: rehearsal || undefined }; }, { expectStage: true });
@@ -1992,14 +2008,14 @@ async function runDraw() {
   const ticket = randomBelow(pool.total) + 1;
   const { entry: winner, part } = ticketOwner(pool, ticket);
   const practice = $("stPractice").checked;
-  const display = (winner.private || S.flags.short) ? shortName(winner.name) : winner.name;
+  const display = displayName(winner);
   const rec = { id: `n${pool.night}-${Date.now().toString(36)}`, night: pool.night, prize: pool.prize, name: display, keyHash: winner.keyHash,
     ticket, held: winner.count, seller: part.seller || "", pkg: part.line, bought: part.date ? part.date.toISOString() : "",
     poolTickets: pool.total, poolEntrants: pool.entries.length, fp: pool.fp, drawnAt: new Date().toISOString(),
     status: "drawn", file: S.source === "sample" ? "sample data" : S.fileName };
   stage.rec = rec;
   // names as shown on screen (never emails or phones), each with its number of tickets
-  const showName = e => (e.private || S.flags.short) ? shortName(e.name) : e.name;
+  const showName = e => displayName(e);
   const tickets = ticketsFromPool(pool, showName);
   const entries = { names: pool.entries.map(showName), counts: pool.entries.map(e => e.count) };
   const rollMs = rollTime(pool.total);

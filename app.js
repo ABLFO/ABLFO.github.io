@@ -317,10 +317,19 @@ async function dsKeys() {
   return DS.keys;
 }
 async function dsPost(body) {
-  const r = await fetch(CFG.store, { method: "POST", headers: { "Content-Type": "text/plain;charset=utf-8" }, body: JSON.stringify(body) });
-  if (!r.ok) throw { code: "unreachable" };
-  return r.json();
+  let r;
+  try { r = await fetch(CFG.store, { method: "POST", headers: { "Content-Type": "text/plain;charset=utf-8" }, body: JSON.stringify(body) }); }
+  catch { throw { code: "unreachable" }; }   // blocked before any answer: usually the deployment isn't open to "Anyone"
+  const t = await r.text().catch(() => "");
+  try { return JSON.parse(t); } catch {}
+  // Google answered with a page instead of data: the script hit an error. Keep Google's own line about it.
+  const txt = t.replace(/<style[\s\S]*?<\/style>|<script[\s\S]*?<\/script>/gi, " ").replace(/<[^>]+>/g, " ").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, "&").replace(/\s+/g, " ");
+  const i = txt.search(/Exception|Error|You do not have permission|Authorization|Script function/i);
+  const detail = i < 0 ? (r.status ? "HTTP " + r.status : "") : txt.slice(i, i + 260).split(/ \(line \d/)[0].trim();
+  throw { code: "script_error", detail };
 }
+const dsWhy = e => e && e.code === "script_error" ? `The Google script hit an error${e.detail ? ": " + e.detail : "."}`
+  : "Couldn't reach the Google script from this page. In the script, open Deploy, Manage deployments, and check that Who has access is Anyone.";
 async function dsCall(op, key = "", data = null, arg = null) {
   const k = await dsKeys(); if (!k) throw { code: "off" };
   const ts = Date.now(), d = data == null ? "" : data, a = arg == null ? "" : String(arg);
@@ -353,13 +362,13 @@ async function dsCheck() {
   if (!CFG.store || !SIGNER) { DS.state = "off"; return false; }
   if (DS.claimed === true) return true;
   try { const j = await dsPost({ op: "ping" }); DS.claimed = !!j.claimed; DS.state = j.claimed ? "on" : "unclaimed"; }
-  catch { DS.state = "error"; DS.err = "Couldn't reach TGA's Google Drive."; return false; }
+  catch (e) { DS.state = "error"; DS.err = dsWhy(e); return false; }
   return DS.claimed;
 }
 async function dsClaim(phrase) {
   const k = await dsKeys(); if (!k) return { ok: false, code: "off" };
   try { const j = await dsPost({ op: "claim", phrase, authKey: k.auth }); if (j.ok) { DS.claimed = true; DS.state = "on"; } return j; }
-  catch { return { ok: false, code: "unreachable" }; }
+  catch (e) { return { ok: false, code: e.code || "unreachable", why: dsWhy(e) }; }
 }
 const dsNote = (ok, what) => { DS.at = new Date().toISOString(); DS.state = ok ? "on" : "error"; DS.err = ok ? "" : what; if (typeof renderStore === "function" && $("storeState")) renderStore(); };
 // The other parts of the desk (the Campaign analysis tab included) use this. Values are any JSON.
@@ -380,7 +389,7 @@ window.TGAStore = TGAStore;
 // kept for checking later, the list of upload fingerprints, and the package fixes. Winners, voids and the log were
 // already shared through the signed live state, so they are not stored here.
 const dsMsg = e => e && e.code === "denied" ? "TGA's Google Drive turned this desk's key away. If the organizer password changed, the store has to be reset (steps in the setup note)."
-  : e && e.code === "unclaimed" ? "The Google script isn't connected yet." : "Couldn't reach TGA's Google Drive.";
+  : e && e.code === "unclaimed" ? "The Google script isn't connected yet." : dsWhy(e);
 const deskPayload = () => ({ header: S.header, rows: S.rows, map: S.map, campaign: S.campaign, fileName: S.fileName, upload: S.upload || null });
 let dsDeskT = null;
 function syncDeskSoon(withCopy) {
@@ -750,6 +759,7 @@ const DESK_HTML = `
       <input type="password" id="storePhrase" autocomplete="off" placeholder="Setup phrase from the Google script" aria-label="Setup phrase">
       <button class="btn" id="storeConnect" type="button">Connect</button>
     </div>
+    <p class="small" id="storeErr" style="color:var(--bad)"></p>
   </section>
 
   <img class="sponsors" src="img/sponsors.jpg?v=2" alt="Thank you to our sponsors">
@@ -2553,8 +2563,9 @@ async function bootDesk() {
     const r = await dsClaim(p); $("storePhrase").value = "";
     toast(r.ok ? "Connected to TGA's Google Drive." : r.code === "wrong_phrase" ? "That phrase doesn't match the one in the Google script."
       : r.code === "no_phrase" ? "Set the setup phrase in the Google script first, then deploy it again."
-      : r.code === "already_claimed" ? "The Google script is already connected." : "Couldn't reach the Google script.");
-    renderStore(); if (r.ok) deskFromDrive();
+      : r.code === "already_claimed" ? "The Google script is already connected." : r.why || "Couldn't reach the Google script.");
+    if (!r.ok && r.why) { DS.err = r.why; $("storeErr").textContent = r.why; }
+    renderStore(); if (r.ok) { $("storeErr").textContent = ""; deskFromDrive(); }
   });
   renderStore();
   deskFromDrive();

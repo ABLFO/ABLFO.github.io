@@ -2,7 +2,7 @@
   TGA Raffle Desk: shared storage in TGA's Google Drive.
 
   Paste this whole file into a new Apps Script project made while signed in to TGA's Google account,
-  set SETUP_PHRASE below, and deploy it as a web app (Execute as: Me, Who has access: Anyone).
+  and deploy it as a web app (Execute as: Me, Who has access: Anyone).
   Steps are in README.md beside this file.
 
   What it does:
@@ -13,8 +13,8 @@
     address, not read anything: an unsigned or wrongly signed call gets "denied".
 */
 
-// Pick any phrase of 8 or more characters before deploying. You type the same phrase once on the desk to connect it.
-// After that first connection it is never used again.
+// Optional. To connect the desk, either run openSetup below and press Connect on the desk within 10 minutes,
+// or pick a phrase of 8 or more characters here and type it once on the desk. Either way it's used only once.
 const SETUP_PHRASE = "CHANGE-ME";
 
 const FOLDER_NAME = "TGA Raffle Desk (private)";
@@ -78,12 +78,25 @@ function doPost(e) {
 // The first desk to connect with the right phrase sets the key. Later claims are refused.
 function claim(req, props, key64) {
   if (key64) return out({ ok: false, code: "already_claimed" });
-  if (!SETUP_PHRASE || SETUP_PHRASE === "CHANGE-ME" || SETUP_PHRASE.length < 8) return out({ ok: false, code: "no_phrase" });
-  if (String(req.phrase || "").trim() !== SETUP_PHRASE) return out({ ok: false, code: "wrong_phrase" });
+  const phraseSet = !!SETUP_PHRASE && SETUP_PHRASE !== "CHANGE-ME" && SETUP_PHRASE.length >= 8;
+  const byPhrase = phraseSet && String(req.phrase || "").trim() === SETUP_PHRASE;
+  const byWindow = Number(props.getProperty("SETUP_OPEN_UNTIL") || 0) > Date.now();
+  if (!byPhrase && !byWindow) return out({ ok: false, code: phraseSet && req.phrase ? "wrong_phrase" : "no_phrase" });
   if (!/^[A-Za-z0-9+/=]{40,}$/.test(String(req.authKey || ""))) return out({ ok: false, code: "bad_request" });
   props.setProperty("AUTH_KEY", req.authKey);
+  props.deleteProperty("SETUP_OPEN_UNTIL");
   getFolder(props);
   return out({ ok: true, claimed: true });
+}
+
+// Run this once from the editor (Run, with openSetup picked) to let the desk connect without a phrase:
+// for the next 10 minutes, pressing Connect on the signed-in desk links it. Only this account can run it.
+function openSetup() {
+  const props = PropertiesService.getScriptProperties();
+  if (props.getProperty("AUTH_KEY")) { Logger.log("Already connected. To connect again, delete the AUTH_KEY script property first."); return; }
+  props.setProperty("SETUP_OPEN_UNTIL", String(Date.now() + 10 * 60 * 1000));
+  getFolder(props);
+  Logger.log("Setup is open for 10 minutes: press Connect on the raffle desk now.");
 }
 
 function verify(req, key64) {

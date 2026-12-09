@@ -497,7 +497,7 @@ function renderStore() {
   const s = $("storeState"); if (!s) return;
   $("storeClaim").hidden = !(CFG.store && DS.state === "unclaimed");
   s.textContent = !CFG.store ? "Not set up yet. Until it is, each browser keeps its own uploaded file, package fixes and upload list; winners and the log are shared already."
-    : DS.state === "unclaimed" ? "The Google script is ready. Type its setup phrase once to connect it."
+    : DS.state === "unclaimed" ? "The Google script is ready. In the script, run openSetup, then press Connect here within 10 minutes."
     : DS.state === "error" ? `${DS.err || "Couldn't reach TGA's Google Drive."} The desk still works in this browser.`
     : DS.state === "on" ? `Connected. The latest upload, package fixes and upload list are the same on every organizer login.${DS.at ? " Last saved " + when(new Date(DS.at)) + "." : ""}`
     : "Checking…";
@@ -756,7 +756,7 @@ const DESK_HTML = `
     <h3 class="small">Shared storage in TGA's Google Drive</h3>
     <p class="muted small" id="storeState"></p>
     <div class="row" id="storeClaim" hidden>
-      <input type="password" id="storePhrase" autocomplete="off" placeholder="Setup phrase from the Google script" aria-label="Setup phrase">
+      <input type="password" id="storePhrase" autocomplete="off" placeholder="Setup phrase (blank after openSetup)" aria-label="Setup phrase">
       <button class="btn" id="storeConnect" type="button">Connect</button>
     </div>
     <p class="small" id="storeErr" style="color:var(--bad)"></p>
@@ -2559,10 +2559,10 @@ async function bootDesk() {
 
   // Shared storage in TGA's Google Drive
   $("storeConnect").addEventListener("click", async () => {
-    const p = $("storePhrase").value.trim(); if (!p) return;
+    const p = $("storePhrase").value.trim();
     const r = await dsClaim(p); $("storePhrase").value = "";
     toast(r.ok ? "Connected to TGA's Google Drive." : r.code === "wrong_phrase" ? "That phrase doesn't match the one in the Google script."
-      : r.code === "no_phrase" ? "Set the setup phrase in the Google script first, then deploy it again."
+      : r.code === "no_phrase" ? "Setup isn't open. In the Google script, run openSetup, then press Connect here within 10 minutes."
       : r.code === "already_claimed" ? "The Google script is already connected." : r.why || "Couldn't reach the Google script.");
     if (!r.ok && r.why) { DS.err = r.why; $("storeErr").textContent = r.why; }
     renderStore(); if (r.ok) { $("storeErr").textContent = ""; deskFromDrive(); }

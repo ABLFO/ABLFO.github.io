@@ -210,6 +210,7 @@ details summary { cursor: pointer; font-weight: 600; font-size: 14px; }
 .w-cta .cta-btn { background: var(--stage-gold); border-color: var(--stage-gold); color: var(--stage); text-decoration: none; font-size: 16px; padding: 10px 22px; }
 .w-card.won { border-color: var(--good); }
 .btn.small { padding: 4px 10px; font-size: 13px; }
+.btn.danger { color: var(--bad); border-color: var(--bad); }
 @media (max-width: 700px) {
   .table-wrap table { min-width: 640px; }
   .step { padding: 16px; }

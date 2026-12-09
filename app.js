@@ -303,7 +303,10 @@ async function publishState(mutate) {
    =================================================================== */
 let holdBack = null; // a result still being revealed stays off the dashboard until the reveal ends
 function officialResults() { return (STATE.results || []).filter(r => !r.practice && r.id !== holdBack); }
-function winnerOf(n) { return officialResults().filter(r => r.night === n && r.status !== "void").sort((a, b) => b.drawnAt.localeCompare(a.drawnAt))[0]; }
+// The newest drawing of a night decides it: if that drawing was voided, the night is open again,
+// and an older drawing it replaced never comes back as the winner (Aaron, Dec 9).
+function latestFor(list, n) { const d = list.filter(r => r.night === n).sort((a, b) => b.drawnAt.localeCompare(a.drawnAt))[0]; return d && d.status !== "void" ? d : undefined; }
+function winnerOf(n) { return latestFor(officialResults(), n); }
 function nextNight() { return NIGHTS.find(N => !winnerOf(N.n)); }
 function confirmedWinner(n) { const w = winnerOf(n); return w && w.confirmed ? w : null; }
 // the gold ribbon over a prize picture once its winner is confirmed
@@ -812,12 +815,13 @@ function savedDraws() {
 function officialDraws() { return S.source === "sample" ? S.practice : savedDraws(); }
 // The results log and its download always show the saved winners, with or without a file loaded (Aaron, Dec 6)
 function logDraws() { return savedDraws().concat(S.practice).sort((a, b) => a.night - b.night || a.drawnAt.localeCompare(b.drawnAt)); }
-function nightRecord(n) { return officialDraws().filter(d => d.night === n && d.status !== "void").sort((a, b) => b.drawnAt.localeCompare(a.drawnAt))[0]; }
+function nightRecord(n) { return latestFor(officialDraws(), n); }
 // The night cards show the saved winner even when no file is loaded (sample mode), so the desk never reads
 // "Selected" or "Not drawn yet" for a night that has a winner (Aaron, Dec 8). Practice draws show only where nothing is saved.
 function cardRecord(n) {
-  const saved = savedDraws().filter(d => d.night === n && d.status !== "void").sort((a, b) => b.drawnAt.localeCompare(a.drawnAt))[0];
-  return saved || (S.source === "sample" ? nightRecord(n) : null);
+  const all = savedDraws().filter(d => d.night === n);
+  if (all.length) return latestFor(all, n) || null;
+  return S.source === "sample" ? nightRecord(n) || null : null;
 }
 // The list for a night is frozen the moment its first drawing happens; later sales never change it.
 // practice draws never freeze a list
@@ -1095,7 +1099,7 @@ function renderLog() {
       el("td", { class: "small" }, el("div", { text: d.file || "–" }), d.fileInfo ? el("div", { class: "muted small", text: fileLine(d.fileInfo) }) : ""),
       el("td", { class: "small", text: new Date(d.drawnAt).toLocaleString("en-US", { dateStyle: "short", timeStyle: "short" }) }),
       el("td", { class: "keep" }, d.practice ? el("span", { class: "chip practice", text: "Practice" }) : d.status === "void" ? el("span", { class: "chip bad", text: "Void: " + (d.voidReason || "") }) : d.localOnly ? el("span", { class: "chip warn", text: "This browser only" }) : replaced(d) ? el("span", { class: "chip warn", text: "Replaced by a later draw" }) : el("span", { class: "chip live", text: "Official" })),
-      el("td", { class: "keep" }, d.status === "void" ? "" : el("div", { class: "row", style: "gap:6px;flex-wrap:nowrap" }, ...logShare(d)))))));
+      el("td", { class: "keep" }, d.status === "void" ? "" : el("div", { class: "row", style: "gap:6px;flex-wrap:nowrap" }, ...logShare(d), d.practice ? null : logVoidButton(d)))))));
   const seq = ++logSeq;
   logBuyers(list).then(map => {
     if (seq !== logSeq) return;
@@ -1104,6 +1108,42 @@ function renderLog() {
       cell.textContent = b ? (b.length > 1 ? `${b.length} buyers share this email: ` : "Buyer (this desk only): ") + b.join(" | ") : (S.source === "file" ? "Buyer not in the loaded file" : "Load the file to see the buyer");
     }
   }).catch(() => {});
+}
+// Void a drawing from the results log, any time after the draw screen is closed (Aaron, Dec 9).
+// Same reasons as the draw screen; a confirmed winner needs one more press. The row stays in the log, marked void.
+const VOID_REASONS = ["Winner couldn't be reached", "Winner isn't eligible", "Drawn from the wrong list", "Other"];
+function logVoidButton(d) {
+  const box = el("span", { class: "row log-void", style: "gap:6px;flex-wrap:nowrap" });
+  const start = () => {
+    const sel = el("select", { "aria-label": "Reason for voiding", class: "log-void-reason" }, ...VOID_REASONS.map(r => el("option", { value: r, text: r })));
+    const go = el("button", { class: "btn small danger log-void-go", type: "button", text: "Void it" });
+    let armed = false;
+    go.addEventListener("click", async () => {
+      if (d.confirmed && !armed) { armed = true; go.textContent = `Yes, void ${d.name}'s confirmed win`; return; }
+      go.disabled = true;
+      if (await voidFromLog(d, sel.value)) refresh(); else go.disabled = false;
+    });
+    box.replaceChildren(sel, go, el("button", { class: "btn small", type: "button", text: "Cancel", onclick: () => box.replaceChildren(open) }));
+  };
+  const open = el("button", { class: "btn small log-void-open", type: "button", text: "Void…", onclick: start });
+  box.append(open);
+  return box;
+}
+async function voidFromLog(d, reason) {
+  if (!SIGNER) { toast(publishError("locked")); return false; }
+  const at = new Date().toISOString();
+  if (d.localOnly) {
+    const l = S.localDraws.find(x => x.id === d.id); if (l) { l.status = "void"; l.voidReason = reason; l.voidedAt = at; } store.set("localDraws", S.localDraws);
+    toast("Voided in this browser. The night can be drawn again."); return true;
+  }
+  const r = await publishState(s => {
+    const x = s.results.find(y => y.id === d.id); if (x) { x.status = "void"; x.voidReason = reason; x.voidedAt = at; }
+    // if the live screen is still showing this result, take it down
+    if (s.live && s.live.id === d.id) s.live = null;
+  });
+  if (!r.ok) { toast("Couldn't void it. " + publishError(r.code)); return false; }
+  toast(`Night ${d.night} voided for everyone. It stays in the log, and the night can be drawn again.`);
+  return true;
 }
 function logShare(d) {
   const pic = el("button", { class: "btn small", type: "button", text: "Picture" });
@@ -1269,8 +1309,8 @@ async function workbook() {
 }
 function resultsAoa() {
   const list = logDraws();
-  return [["Night", "Prize", "Winner", "Winning ticket", "Package it came from", "Sold by", "Tickets held", "Tickets in pool", "People in pool", "Fingerprint", "Drawn at", "Status", "Void reason", "Source file", "File uploaded at", "File rows", "File tickets", "File newest purchase", "File hash"],
-    ...list.map(d => [d.night, `#${d.prize} ${PRIZES[d.prize].name}`, d.name, d.ticket, d.pkg || "", d.seller || "", d.held, d.poolTickets, d.poolEntrants, d.fp, d.drawnAt, d.practice ? "practice" : d.status, d.voidReason || "", d.file || "", d.fileInfo ? d.fileInfo.at : "", d.fileInfo ? d.fileInfo.rows : "", d.fileInfo ? d.fileInfo.tickets : "", d.fileInfo ? d.fileInfo.newest : "", d.fileInfo ? d.fileInfo.hash : ""])];
+  return [["Night", "Prize", "Winner", "Winning ticket", "Package it came from", "Sold by", "Tickets held", "Tickets in pool", "People in pool", "Fingerprint", "Drawn at", "Status", "Void reason", "Voided at", "Source file", "File uploaded at", "File rows", "File tickets", "File newest purchase", "File hash"],
+    ...list.map(d => [d.night, `#${d.prize} ${PRIZES[d.prize].name}`, d.name, d.ticket, d.pkg || "", d.seller || "", d.held, d.poolTickets, d.poolEntrants, d.fp, d.drawnAt, d.practice ? "practice" : d.status, d.voidReason || "", d.voidedAt || "", d.file || "", d.fileInfo ? d.fileInfo.at : "", d.fileInfo ? d.fileInfo.rows : "", d.fileInfo ? d.fileInfo.tickets : "", d.fileInfo ? d.fileInfo.newest : "", d.fileInfo ? d.fileInfo.hash : ""])];
 }
 
 /* ===================================================================
@@ -2061,7 +2101,7 @@ function operatorControls(mode) {
     ...shareButtons(stage.rec, stage.names, true).slice(1),
     el("button", { class: "btn gold", type: "button", onclick: closeStage, text: "Done" }));
   if (mode === "void") {
-    const sel = el("select", { id: "voidReason", "aria-label": "Reason for voiding" }, ...["Winner couldn't be reached", "Winner isn't eligible", "Drawn from the wrong list", "Other"].map(r => el("option", { value: r, text: r })));
+    const sel = el("select", { id: "voidReason", "aria-label": "Reason for voiding" }, ...VOID_REASONS.map(r => el("option", { value: r, text: r })));
     c.append(el("span", { style: "color:var(--stage-muted)", text: "Void this result because" }), sel,
       el("button", { class: "btn", type: "button", onclick: () => operatorControls("done"), text: "Keep the winner" }),
       el("button", { class: "btn gold", type: "button", onclick: () => voidAndRedraw(sel.value), text: "Void it" }));

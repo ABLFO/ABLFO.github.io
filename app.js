@@ -298,6 +298,202 @@ async function publishState(mutate) {
   } catch (e) { return { ok: false, code: (e && e.code) || "upstream_error" }; }
 }
 
+/* ---------- Shared storage in TGA's Google Drive (Aaron, Dec 9: the desk the same from every login) ----------
+   A small Apps Script web app owned by TGA's Google account keeps one private Drive folder (scripts/drive-store).
+   Every call is signed with a key derived from the organizer key, and every value is encrypted here in the browser
+   with a second derived key, so the Drive folder only ever holds scrambled text. CFG.store is the web app's address;
+   until it is set, the desk works as before, one browser at a time. */
+const DS = { keys: null, keysFor: null, claimed: null, state: "off", at: "", err: "" };
+async function dsKeys() {
+  const raw = session.get("key", null);
+  if (!raw || !CFG.store) return null;
+  if (DS.keys && DS.keysFor === raw) return DS.keys;
+  const base = await crypto.subtle.importKey("raw", unb64(raw), "HKDF", false, ["deriveKey", "deriveBits"]);
+  const h = info => ({ name: "HKDF", hash: "SHA-256", salt: encUtf8("tga-drive-store"), info: encUtf8(info) });
+  const auth = new Uint8Array(await crypto.subtle.deriveBits(h("auth-v1"), base, 256));
+  const aes = await crypto.subtle.deriveKey(h("enc-v1"), base, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+  const mac = await crypto.subtle.importKey("raw", auth, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  DS.keys = { auth: b64(auth), aes, mac }; DS.keysFor = raw;
+  return DS.keys;
+}
+async function dsPost(body) {
+  const r = await fetch(CFG.store, { method: "POST", headers: { "Content-Type": "text/plain;charset=utf-8" }, body: JSON.stringify(body) });
+  if (!r.ok) throw { code: "unreachable" };
+  return r.json();
+}
+async function dsCall(op, key = "", data = null, arg = null) {
+  const k = await dsKeys(); if (!k) throw { code: "off" };
+  const ts = Date.now(), d = data == null ? "" : data, a = arg == null ? "" : String(arg);
+  const sig = b64(await crypto.subtle.sign("HMAC", k.mac, encUtf8([op, key, ts, a, d].join("\n"))));
+  const j = await dsPost({ op, key, ts, arg: a, data: d, sig });
+  if (!j || !j.ok) throw (j || { code: "unreachable" });
+  return j;
+}
+async function dsZip(text) {
+  if (typeof CompressionStream === "undefined") return { z: false, bytes: encUtf8(text) };
+  return { z: true, bytes: new Uint8Array(await new Response(new Blob([text]).stream().pipeThrough(new CompressionStream("gzip"))).arrayBuffer()) };
+}
+async function dsUnzip(bytes, z) {
+  if (!z) return new TextDecoder().decode(bytes);
+  return new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"))).text();
+}
+async function dsSeal(value) {
+  const k = await dsKeys(); const { z, bytes } = await dsZip(JSON.stringify(value));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, k.aes, bytes);
+  return JSON.stringify({ v: 1, z, iv: b64(iv), ct: b64(ct) });
+}
+async function dsOpen(text) {
+  const k = await dsKeys(); const box = JSON.parse(text);
+  const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv: unb64(box.iv) }, k.aes, unb64(box.ct));
+  return JSON.parse(await dsUnzip(new Uint8Array(plain), box.z));
+}
+// Is the store set up and connected? Asks the web app once per page; "unclaimed" means it waits for the setup phrase.
+async function dsCheck() {
+  if (!CFG.store || !SIGNER) { DS.state = "off"; return false; }
+  if (DS.claimed === true) return true;
+  try { const j = await dsPost({ op: "ping" }); DS.claimed = !!j.claimed; DS.state = j.claimed ? "on" : "unclaimed"; }
+  catch { DS.state = "error"; DS.err = "Couldn't reach TGA's Google Drive."; return false; }
+  return DS.claimed;
+}
+async function dsClaim(phrase) {
+  const k = await dsKeys(); if (!k) return { ok: false, code: "off" };
+  try { const j = await dsPost({ op: "claim", phrase, authKey: k.auth }); if (j.ok) { DS.claimed = true; DS.state = "on"; } return j; }
+  catch { return { ok: false, code: "unreachable" }; }
+}
+const dsNote = (ok, what) => { DS.at = new Date().toISOString(); DS.state = ok ? "on" : "error"; DS.err = ok ? "" : what; if (typeof renderStore === "function" && $("storeState")) renderStore(); };
+// The other parts of the desk (the Campaign analysis tab included) use this. Values are any JSON.
+const TGAStore = {
+  ready: () => !!(CFG.store && SIGNER && DS.claimed === true),
+  check: () => dsCheck(),
+  async get(key) { const j = await dsCall("get", key); dsNote(true); return j.found ? { value: await dsOpen(j.data), rev: j.rev } : null; },
+  async put(key, value, ifRev) {
+    try { const j = await dsCall("put", key, await dsSeal(value), ifRev || null); dsNote(true); return { ok: true, rev: j.rev }; }
+    catch (e) { if (e && e.code === "conflict") return { ok: false, code: "conflict", rev: e.rev }; dsNote(false, "Couldn't save to TGA's Google Drive."); throw e; }
+  },
+  async list(prefix = "") { const j = await dsCall("list", "", null, prefix); dsNote(true); return j.items || []; },
+  async del(key) { await dsCall("del", key); dsNote(true); return true; },
+};
+window.TGAStore = TGAStore;
+
+// What the desk shares through the store: the newest upload (everything a drawing needs), a copy of each upload
+// kept for checking later, the list of upload fingerprints, and the package fixes. Winners, voids and the log were
+// already shared through the signed live state, so they are not stored here.
+const dsMsg = e => e && e.code === "denied" ? "TGA's Google Drive turned this desk's key away. If the organizer password changed, the store has to be reset (steps in the setup note)."
+  : e && e.code === "unclaimed" ? "The Google script isn't connected yet." : "Couldn't reach TGA's Google Drive.";
+const deskPayload = () => ({ header: S.header, rows: S.rows, map: S.map, campaign: S.campaign, fileName: S.fileName, upload: S.upload || null });
+let dsDeskT = null;
+function syncDeskSoon(withCopy) {
+  if (!TGAStore.ready() || S.source !== "file" || !S.upload) return;
+  DS.pendingCopy = DS.pendingCopy || !!withCopy;
+  clearTimeout(dsDeskT); dsDeskT = setTimeout(syncDeskNow, 800);
+}
+async function syncDeskNow() {
+  const copy = DS.pendingCopy; DS.pendingCopy = false;
+  if (!TGAStore.ready() || S.source !== "file" || !S.upload) return;
+  try {
+    const p = deskPayload();
+    const w = await TGAStore.put("desk/latest", p);
+    DS.latestRev = w.rev; DS.latestAt = S.upload.at;
+    if (copy && S.upload.hash) { await TGAStore.put("uploads/" + S.upload.hash, p); await syncUploadIndex(); }
+  } catch (e) { dsNote(false, dsMsg(e)); }
+}
+function mergeUploads(a, b) {
+  const m = new Map();
+  for (const u of [...(a || []), ...(b || [])]) if (u && u.hash && u.at) m.set(u.hash + "|" + u.at, u);
+  return [...m.values()].sort((x, y) => String(y.at).localeCompare(String(x.at))).slice(0, UPLOAD_KEEP);
+}
+async function syncUploadIndex() {
+  let merged = uploadHistory();
+  for (let i = 0; i < 3; i++) {
+    const r = await TGAStore.get("uploads/index");
+    merged = mergeUploads(r ? r.value : [], uploadHistory());
+    const w = await TGAStore.put("uploads/index", merged, r ? r.rev : null);
+    if (w.ok) break;
+  }
+  store.set("uploads", merged); renderUploads();
+  // keep the copies of the listed uploads and of every file a drawing used; older copies go to Drive's trash
+  const keep = new Set(merged.map(u => u.hash));
+  for (const d of savedDraws()) if (d.fileInfo && d.fileInfo.hash) keep.add(d.fileInfo.hash);
+  for (const it of await TGAStore.list("uploads/")) { const h = it.key.slice(8); if (h !== "index" && !keep.has(h)) await TGAStore.del(it.key); }
+}
+// A package fix made on one login reaches the others. Only the fixes changed here are applied over the stored set,
+// so two organizers fixing different packages don't undo each other.
+async function shareOverrides(changes) {
+  if (!TGAStore.ready()) return;
+  try {
+    for (let i = 0; i < 3; i++) {
+      const r = await TGAStore.get("desk/overrides");
+      const next = { ...(r ? r.value || {} : S.overrides) };
+      for (const [k, v] of Object.entries(changes)) { if (v == null || v === "") delete next[k]; else next[k] = v; }
+      const w = await TGAStore.put("desk/overrides", next, r ? r.rev : null);
+      if (!w.ok) continue;
+      const changed = JSON.stringify(next) !== JSON.stringify(S.overrides);
+      S.overrides = next; store.set("overrides", next);
+      if (changed) refresh();
+      return;
+    }
+  } catch (e) { dsNote(false, dsMsg(e)); }
+}
+async function applyDesk(v) {
+  Object.assign(S, { header: v.header, rows: v.rows, map: v.map || {}, campaign: v.campaign ?? null, fileName: v.fileName || "", upload: v.upload || null, source: "file", selected: null });
+  DS.latestAt = v.upload ? v.upload.at : "";
+  $("storeNote") && $("storeNote").replaceChildren();
+  try { const ix = TGAStore.ready() && await TGAStore.get("uploads/index"); if (ix) store.set("uploads", mergeUploads(ix.value, uploadHistory())); } catch {}
+  stashDesk(); await refresh(); renderUploads();
+  window.TGAAnalysis && TGAAnalysis.liveChanged();
+}
+function showNewer(v) {
+  const n = $("storeNote"); if (!n) return;
+  n.replaceChildren(el("div", { class: "notice warn" },
+    `A newer upload is in TGA's Google Drive: ${v.fileName} (${fileLine(v.upload)}). `,
+    el("button", { class: "btn small", type: "button", text: "Load the newer upload", onclick: async () => { await applyDesk(v); toast(`Loaded ${v.fileName} from TGA's Google Drive.`); } })));
+}
+// After sign-in: bring this login up to date from the store, and share anything newer this browser has.
+async function deskFromDrive() {
+  if (!(await dsCheck())) { renderStore(); return; }
+  renderStore();
+  try {
+    const ov = await TGAStore.get("desk/overrides");
+    let changed = false;
+    if (ov && JSON.stringify(ov.value || {}) !== JSON.stringify(S.overrides)) { S.overrides = ov.value || {}; store.set("overrides", S.overrides); changed = true; }
+    const ix = await TGAStore.get("uploads/index");
+    if (ix) { store.set("uploads", mergeUploads(ix.value, uploadHistory())); renderUploads(); }
+    const latest = await TGAStore.get("desk/latest");
+    const mine = S.source === "file" && S.upload ? S.upload.at || "" : "";
+    if (latest && latest.value && latest.value.rows) {
+      const v = latest.value, theirs = v.upload ? v.upload.at || "" : "";
+      DS.latestRev = latest.rev;
+      if (!mine) { await applyDesk(v); toast(`Loaded the latest upload from TGA's Google Drive: ${v.fileName}`); return; }
+      if (theirs > mine && !(v.upload && S.upload && v.upload.hash === S.upload.hash)) showNewer(v);
+      else if (mine > theirs) syncDeskSoon(true);
+      else DS.latestAt = theirs;
+    } else if (mine) syncDeskSoon(true);
+    if (changed) await refresh();
+  } catch (e) { dsNote(false, dsMsg(e)); }
+}
+// While the desk is open, look every few minutes for an upload made on another login.
+async function watchDrive() {
+  if (!TGAStore.ready() || !$("storeNote")) return;
+  try {
+    const it = (await TGAStore.list("desk/")).find(x => x.key === "desk/latest");
+    if (!it || it.rev === DS.latestRev) return;
+    const r = await TGAStore.get("desk/latest"); if (!r) return;
+    DS.latestRev = r.rev;
+    const v = r.value, mine = S.source === "file" && S.upload ? S.upload.at || "" : "";
+    if (v && v.rows && v.upload && v.upload.at > mine) { if (!mine) await applyDesk(v); else showNewer(v); }
+  } catch {}
+}
+function renderStore() {
+  const s = $("storeState"); if (!s) return;
+  $("storeClaim").hidden = !(CFG.store && DS.state === "unclaimed");
+  s.textContent = !CFG.store ? "Not set up yet. Until it is, each browser keeps its own uploaded file, package fixes and upload list; winners and the log are shared already."
+    : DS.state === "unclaimed" ? "The Google script is ready. Type its setup phrase once to connect it."
+    : DS.state === "error" ? `${DS.err || "Couldn't reach TGA's Google Drive."} The desk still works in this browser.`
+    : DS.state === "on" ? `Connected. The latest upload, package fixes and upload list are the same on every organizer login.${DS.at ? " Last saved " + when(new Date(DS.at)) + "." : ""}`
+    : "Checking…";
+}
+
 /* ===================================================================
    Watch view
    =================================================================== */
@@ -478,6 +674,7 @@ const DESK_HTML = `
     </div>
     <div class="stats" id="loadStats"></div>
     <div id="loadNotices" style="display:grid;gap:8px"></div>
+    <div id="storeNote" style="display:grid;gap:8px"></div>
     <details id="upDetails">
       <summary>Uploads saved in this browser</summary>
       <p class="muted small" style="margin-top:6px">Each upload's fingerprint is kept here, newest first: when it was uploaded, its rows and tickets, its newest purchase and a hash of the file. The file itself is not kept. Each drawing records the fingerprint of the file it used.</p>
@@ -547,6 +744,12 @@ const DESK_HTML = `
       <button class="btn" id="signOut" type="button">Sign out</button>
     </div>
     <p class="muted small">To change the organizer password, ask Claude to issue a new one; the page is updated with it.</p>
+    <h3 class="small">Shared storage in TGA's Google Drive</h3>
+    <p class="muted small" id="storeState"></p>
+    <div class="row" id="storeClaim" hidden>
+      <input type="password" id="storePhrase" autocomplete="off" placeholder="Setup phrase from the Google script" aria-label="Setup phrase">
+      <button class="btn" id="storeConnect" type="button">Connect</button>
+    </div>
   </section>
 
   <img class="sponsors" src="img/sponsors.jpg?v=2" alt="Thank you to our sponsors">
@@ -928,7 +1131,7 @@ function renderLoad() {
 
   const grid = $("mapGrid"); grid.replaceChildren();
   for (const f of FIELDS) {
-    const sel = el("select", { id: "map-" + f.key, onchange: e => { const v = e.target.value; if (v === "") delete S.map[f.key]; else S.map[f.key] = +v; if (f.key === "campaign") S.campaign = pickCampaign(campaignsIn()); stashDesk(); refresh(); } },
+    const sel = el("select", { id: "map-" + f.key, onchange: e => { const v = e.target.value; if (v === "") delete S.map[f.key]; else S.map[f.key] = +v; if (f.key === "campaign") S.campaign = pickCampaign(campaignsIn()); stashDesk(); syncDeskSoon(); refresh(); } },
       el("option", { value: "", text: "(not in file)" }),
       ...S.header.map((h, i) => el("option", { value: String(i), text: `${colLetter(i)}: ${norm(h) || "(blank heading)"}` })));
     sel.value = S.map[f.key] != null ? String(S.map[f.key]) : "";
@@ -939,7 +1142,7 @@ function pkgSelect(g) {
   const sel = el("select", { "aria-label": `What is "${g.text}"?`, onchange: e => {
     const v = e.target.value;
     if (v === "") delete S.overrides[g.key]; else S.overrides[g.key] = v;
-    store.set("overrides", S.overrides); refresh();
+    store.set("overrides", S.overrides); refresh(); shareOverrides({ [g.key]: v });
   } },
     el("option", { value: "", text: g.rule && g.how !== "you" ? "Matched automatically" : "Choose what this is…" }),
     el("option", { value: "skip", text: "Not a raffle ticket (leave out)" }),
@@ -962,7 +1165,7 @@ function renderPackages() {
     box.append(el("div", { class: "notice bad" },
       `${needs.length === 1 ? "One item" : needs.length + " items"} in the file didn't match a raffle package. Choose what each one is. Your choices are remembered for later files.`,
       needs.some(g => g.blank) ? el("div", { style: "margin-top:8px" }, el("button", { class: "btn", type: "button", onclick: () => {
-        needs.filter(g => g.blank).forEach(g => S.overrides[g.key] = "skip"); store.set("overrides", S.overrides); refresh();
+        needs.filter(g => g.blank).forEach(g => S.overrides[g.key] = "skip"); store.set("overrides", S.overrides); refresh(); shareOverrides(Object.fromEntries(needs.filter(g => g.blank).map(g => [g.key, "skip"])));
       }, text: "Leave out every purchase with no package chosen" })) : ""));
   } else {
     box.append(el("div", { class: "notice good", text: "Every package in the file is matched. Check the ticket counts below look right." }));
@@ -1221,7 +1424,7 @@ async function readFile(file) {
     await loadTable(aoa, file.name, "file");
     const P = S.processed;
     Object.assign(S.upload, { rows: S.rows.length, purchases: P ? P.counted : 0, tickets: ticketTotal(), newest: P && P.latest ? P.latest.toISOString() : "" });
-    recordUpload({ ...S.upload }); stashDesk(); renderUploads();
+    recordUpload({ ...S.upload }); stashDesk(); renderUploads(); syncDeskSoon(true);
     toast(`Loaded ${file.name}`);
   } catch (err) { toast("Couldn't read that file. Save it from CauseMatch as .xlsx or .csv and try again."); }
 }
@@ -2287,7 +2490,7 @@ async function bootDesk() {
     drop.addEventListener("drop", e => uploadFiles([...e.dataTransfer.files]));
   }
   $("loadSample").addEventListener("click", () => { loadTable(sampleData(), "", "sample"); toast("Sample data loaded. Draws are practice only."); });
-  $("campaignSel").addEventListener("change", e => { S.campaign = e.target.value; S.selected = null; stashDesk(); refresh(); });
+  $("campaignSel").addEventListener("change", e => { S.campaign = e.target.value; S.selected = null; stashDesk(); syncDeskSoon(); refresh(); });
   $("dlWorkbook").addEventListener("click", workbook);
   $("dlResults").addEventListener("click", () => {
     const csv = resultsAoa().map(r => r.map(v => { const s = String(v ?? ""); return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; }).join(",")).join("\n");
@@ -2317,7 +2520,7 @@ async function bootDesk() {
     toast(r.ok ? "Live screen cleared. Viewers see the schedule and winners." : publishError(r.code));
   });
   $("viewLive").addEventListener("click", () => { MEM.mode = null; session.del("mode"); clearHash(); boot(); });
-  $("signOut").addEventListener("click", () => { window.TGAAnalysis && TGAAnalysis.reset(); SIGNER = null; MEM.mode = null; session.del("key"); session.del("mode"); session.del("desk"); clearHash(); boot(); });
+  $("signOut").addEventListener("click", () => { window.TGAAnalysis && TGAAnalysis.reset(); SIGNER = null; DS.keys = null; DS.keysFor = null; clearInterval(DS.watchT); MEM.mode = null; session.del("key"); session.del("mode"); session.del("desk"); clearHash(); boot(); });
   document.addEventListener("keydown", e => { if (e.key === "Escape" && !$("stage").hidden) closeStage(); });
 
   // Bring back the file and settings from before the page reloaded
@@ -2343,6 +2546,19 @@ async function bootDesk() {
     TGAAnalysis.mount($("anaView"), { live: () => (S.source === "file" && S.rows && S.rows.length ? { header: S.header, rows: S.rows, name: S.fileName } : null), toast, loadRaffle: f => readFile(f) });
   } else $("anaView").textContent = "The analysis didn't load. Reload the page.";
   showTab(session.get("tab", "draw") === "analysis" ? "analysis" : "draw");
+
+  // Shared storage in TGA's Google Drive
+  $("storeConnect").addEventListener("click", async () => {
+    const p = $("storePhrase").value.trim(); if (!p) return;
+    const r = await dsClaim(p); $("storePhrase").value = "";
+    toast(r.ok ? "Connected to TGA's Google Drive." : r.code === "wrong_phrase" ? "That phrase doesn't match the one in the Google script."
+      : r.code === "no_phrase" ? "Set the setup phrase in the Google script first, then deploy it again."
+      : r.code === "already_claimed" ? "The Google script is already connected." : "Couldn't reach the Google script.");
+    renderStore(); if (r.ok) deskFromDrive();
+  });
+  renderStore();
+  deskFromDrive();
+  clearInterval(DS.watchT); DS.watchT = setInterval(watchDrive, 3 * 60e3);
 
 }
 function publishError(code) {

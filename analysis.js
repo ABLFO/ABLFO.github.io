@@ -164,7 +164,7 @@ function giftsFrom(table, src) {
       camp, src, t: when ? when.t : null, day: when ? when.day : null, hour: when ? when.hour : null,
       amt, matched: Math.max(matched, amt), tip: toNum(get(r, "tip")),
       first, last, name, email, phone: ph ? (pre && pre !== "+1" && pre !== "1" ? pre + " " : "") + ph : "", us: !pre || pre === "+1" || pre === "1",
-      city: clean(get(r, "city")), state: clean(get(r, "state")),
+      city: clean(get(r, "city")), state: clean(get(r, "state")), address: clean(get(r, "address")), zip: clean(get(r, "zip")), display: clean(get(r, "display")),
       student, team: clean(get(r, "team")),
       perks: perksOf(get(r, "perk"), get(r, "perkAmt"), get(r, "perkQty")),
       offline: /offline|import|check|cash/i.test(clean(get(r, "payType")) + " " + clean(get(r, "dtype"))),
@@ -217,7 +217,7 @@ function perkKind(p) {
 const KIND_ORDER = ["10 in each (every prize)", "5 in each (every prize)", "2 in each (every prize)", "1 in each (every prize)", "Gold package", "Silver package", "Single prize, $50 tier", "Single prize, $36 tier", "Other", "No prize picked"];
 
 /* ---------- Building the picture ---------- */
-function build(tables, live) {
+function build(tables, live, famOpts) {
   // the newest file for each campaign wins, so refunds and late gifts follow the latest export
   const byCamp = new Map();
   const all = [...tables.map(t => ({ ...t, live: false })), ...(live ? [{ ...live, live: true }] : [])];
@@ -247,7 +247,10 @@ function build(tables, live) {
   const studentFix = canonStudents(gifts, camps);
   for (const g of gifts) { g.studentRaw = g.student; if (g.student) g.student = studentFix.map.get(g.student) ?? g.student; }
   // people: see sameDonors() for how gifts are matched to one donor
-  const { groups, review } = sameDonors(gifts);
+  const { groups: personOf, review } = sameDonors(gifts);
+  // families: people joined into one household (see families())
+  const F = families(gifts, personOf, famOpts || {});
+  const groups = personOf.map(id => F.famOf.get(id));
   const people = new Map();
   gifts.forEach((g, i) => {
     const id = groups[i];
@@ -271,7 +274,7 @@ function build(tables, live) {
     p.emails = [...new Set(gs.map(g => g.email).filter(Boolean))];
     const ph = latest("phone"); p.phone = ph ? ph.phone : ""; p.us = ph ? ph.us : true;
     // every phone number they used, newest first
-    const pm = new Map(); for (const g of [...gs].reverse()) if (g.phone) { const k = g.phone.replace(/\D/g, "").slice(-10); if (!pm.has(k)) pm.set(k, { phone: g.phone, us: g.us }); }
+    const pm = new Map(); for (const g of [...gs].reverse()) if (g.phone) { const k = g.phone.replace(/\D/g, "").slice(-10); if (k.length >= 7 && !/^(\d)\1+$/.test(k) && !pm.has(k)) pm.set(k, { phone: g.phone, us: g.us }); }
     p.phoneList = [...pm.values()];
     p.emails = [...new Set([...gs].reverse().map(g => g.email).filter(Boolean))];
     const loc = latest("city"); p.city = loc ? [loc.city, loc.state].filter(Boolean).join(", ") : "";
@@ -279,19 +282,29 @@ function build(tables, live) {
     p.total = sum(gs, g => g.amt);
     p.firstCamp = camps.get(gs[0].camp); p.lastCamp = camps.get(gs[gs.length - 1].camp);
     p.private = gs.some(g => g.private);
+    const ms = F.members.get(p.id) || [];
+    p.members = ms; p.famWhy = F.why.get(p.id) || [];
+    if (ms.length > 1) { const label = familyLabel(ms); p.names = [...new Set([p.name, ...p.names, ...ms.map(m => m.name)])].filter(n => n !== label); p.name = label; p.family = true; }
   }
   const byGift = new Map(); for (const p of people.values()) for (const g of p.gifts) byGift.set(g, p);
   for (const r of review) { r.a = byGift.get(r.ga); r.b = byGift.get(r.gb); }
   // one email or phone under names that share nothing: often a gift paid for someone else
-  for (const p of people.values()) {
-    const main = new Set(nameKey(p.name).split(" ").filter(Boolean));
-    for (const n of p.names) {
+  for (const m of F.persons) { // within one person, not across a family
+    const main = new Set(nameKey(m.name).split(" ").filter(Boolean)), p = byGift.get(m.gifts[0]);
+    for (const n of m.nameN.keys()) {
+      if (n === m.name) continue;
       const t = nameKey(n).split(" ").filter(Boolean);
-      if (main.size && t.length && !t.some(w => main.has(w))) { const ga = p.gifts.find(g => g.name === p.name), gb = p.gifts.find(g => g.name === n); review.push({ kind: "shared", a: p, b: p, ga, gb, why: "one email or phone under two different names; counted as one donor" }); }
+      if (main.size && t.length && !t.some(w => main.has(w))) { const ga = m.gifts.find(g => g.name === m.name), gb = m.gifts.find(g => g.name === n); review.push({ kind: "shared", a: p, b: p, ga, gb, why: "one email or phone under two different names; counted as one donor" }); }
     }
   }
   const list = [...people.values()];
-  return { camps: order, campByKey: camps, people: list, gifts, studentFix: studentFix.notes, review: lookAlikes(list, review) };
+  const famOfPerson = new Map(); for (const p of list) for (const m of p.members) famOfPerson.set(m.id, p);
+  // a close call waiting on a person, as seen from each family: "maybe the same family as ..."
+  const pendFor = new Map();
+  const pending = F.pending.map(x => ({ ...x, fa: famOfPerson.get(x.a.id), fb: famOfPerson.get(x.b.id) })).filter(x => x.fa && x.fb && x.fa !== x.fb);
+  for (const x of pending) for (const [me, other] of [[x.fa, x.fb], [x.fb, x.fa]]) { if (!pendFor.has(me)) pendFor.set(me, []); pendFor.get(me).push(other); }
+  const fam = { pending, pendFor, kept: F.kept, famOfPerson, persons: F.persons };
+  return { camps: order, campByKey: camps, people: list, gifts, studentFix: studentFix.notes, review: lookAlikes(list, review), fam };
 }
 
 /* ---------- Matching students and donors ----------
@@ -357,8 +370,13 @@ function sameDonors(gifts) {
   const parent = new Map(), find = k => { while (parent.get(k) !== k) { parent.set(k, parent.get(parent.get(k))); k = parent.get(k); } return k; };
   const add = k => { if (!parent.has(k)) parent.set(k, k); }, union = (a, b) => { add(a); add(b); const ra = find(a), rb = find(b); if (ra !== rb) parent.set(rb, ra); return ra; };
   const phoneKey = g => { const d = g.phone.replace(/\D/g, ""), t = g.us ? d.slice(-10) : d; return t.length >= 10 && !/^(\d)\1+$/.test(t) ? "p:" + t : ""; };
-  // 1. the same email or the same phone number is the same donor (a household shares one)
-  gifts.forEach((g, i) => { const n = "g:" + i; add(n); for (const k of [g.email && "e:" + g.email, phoneKey(g)].filter(Boolean)) union(n, k); });
+  // 1. the same email or the same phone number is the same donor (a household shares one), except an
+  // email or phone the office typed in for other people's cash and check sales: the school's own
+  // addresses, or one used under three or more different last names
+  const lastsOf = new Map();
+  gifts.forEach(g => { const l = (nameKey(g.name).split(" ").pop() || ""); if (!l) return; for (const k of [g.email && "e:" + g.email, phoneKey(g)].filter(Boolean)) { if (!lastsOf.has(k)) lastsOf.set(k, new Set()); lastsOf.get(k).add(l); } });
+  const entry = k => /@tgatexas\.org$/.test(k) || (lastsOf.get(k) || new Set()).size >= 3;
+  gifts.forEach((g, i) => { const n = "g:" + i; add(n); for (const k of [g.email && "e:" + g.email, phoneKey(g)].filter(Boolean)) if (!entry(k)) union(n, k); });
   // 2. the same full name is the same donor too, unless the two live in different cities
   const cityOf = g => g.city.toLowerCase().replace(/[^a-z]/g, "");
   const where = new Map(), contacts = new Set();
@@ -388,23 +406,181 @@ function sameDonors(gifts) {
   return { groups: gifts.map((g, i) => find("g:" + i)), review };
 }
 // names close enough that someone should look: "Avigail" and "Avigayil Cohen", or "Rivka Cohen" and "Moshe and Rivka Cohen"
-function lookAlikes(people, review) {
+function lookAlikes(people, review) { // close first names now wait on the Families tab (families())
   const out = [], seen = new Set();
   for (const r of review) { if (!r.a || !r.b) continue; const k = r.kind + [r.a.id, r.b.id].sort().join("|"); if (seen.has(k)) continue; seen.add(k); out.push(r); }
-  const bySur = new Map();
-  for (const p of people) { const k = nameKey(p.name); if (!k) continue; const w = k.split(" "); const s = w[w.length - 1]; if (!bySur.has(s)) bySur.set(s, []); bySur.get(s).push({ p, w: w.slice(0, -1) }); }
-  for (const [, list] of bySur) {
+  return out;
+}
+/* ---------- Families ----------
+   One family counts as one giver (Aaron, Dec 9): when a husband gave last year and his wife
+   gave this year, the family is in this year, and he isn't on anyone's call list.
+   Gifts are first joined into people (sameDonors), then people into families:
+   - on their own when they share an email or phone (already one person), or when a gift's own
+     name or display name names the couple ("Moshe & Rivka Cohen"), or TGA's QuickBooks lists
+     the couple, and each first name matches exactly one person with that last name;
+   - for a person to confirm on the Families tab, on closer calls: a first name spelled close to
+     the couple's, two people with one last name giving through a student with that name, the
+     same street address, or first names a letter apart.
+   What a person decides on the Families tab (same family, not the same) is shared by every
+   organizer desk and always wins over the rules. */
+const FIRSTS = [["dovid", "david"], ["moshe", "moses"], ["yosef", "joseph"], ["yossi", "yosef"], ["avi", "avraham"], ["avrohom", "avraham"], ["avrum", "avraham"],
+  ["shmuel", "samuel"], ["yaakov", "jacob"], ["yankel", "yaakov"], ["yitzchak", "isaac"], ["binyomin", "benjamin"], ["binyamin", "benjamin"], ["dov", "dovid"],
+  ["rivky", "rivka"], ["rivki", "rivka"], ["sara", "sarah"], ["suri", "sarah"], ["esti", "esther"], ["estie", "esther"], ["miri", "miriam"], ["chavi", "chava"],
+  ["malky", "malka"], ["malkie", "malka"], ["tzippy", "tzipora"], ["tzippy", "tziporah"], ["shoshi", "shoshana"], ["chani", "chana"], ["channie", "chana"],
+  ["devora", "devorah"], ["dvora", "devorah"], ["leah", "lea"], ["shaindy", "shaindel"], ["faigy", "faige"], ["frumie", "frumet"], ["elisheva", "sheva"]];
+const firstClose = (a, b) => !!a && !!b && a !== b && (FIRSTS.some(([x, y]) => (a === x && b === y) || (a === y && b === x)) || NICK.some(([x, y]) => (a === x && b === y) || (a === y && b === x))
+  || (a.length >= 4 && b.length >= 4 && (editOne(a, b) || swapped(a, b))));
+const COUPLE = /\s*(?:&|\+|\band\b)\s*/i;
+const nameWords = s => String(s || "").toLowerCase().replace(/[^a-z ]/g, " ").split(/\s+/).filter(t => t && !TITLES.has(t));
+// "Moshe & Rivka Cohen", "Cohen, Moshe & Rivka", "Moshe and Rivka" (+ a last name hint) -> { last, a: [first], b: [first] }
+function coupleOf(text, lastHint) {
+  const s = clean(text).replace(/\([^)]*\)/g, " ");
+  if (!COUPLE.test(s) || /famil|kids|children|grand|zaid|bubb|nana|savta|saba|staff|class/i.test(s)) return null;
+  let last = "", parts;
+  if (s.includes(",")) { const i = s.indexOf(","); last = s.slice(0, i); parts = s.slice(i + 1).split(COUPLE); } else parts = s.split(COUPLE);
+  if (parts.length !== 2) return null;
+  const w = parts.map(nameWords);
+  if (!w[0].length || !w[1].length) return null;
+  if (last) last = nameWords(last).pop() || "";
+  else if (w[1].length >= 2) last = w[1].pop();
+  else last = (nameWords(lastHint).pop() || "");
+  if (!last || w[0].length > 2 || w[1].length > 2) return null;
+  return { last, a: [w[0][0]], b: [w[1][0]] };
+}
+function families(gifts, groups, opts = {}) {
+  const P = new Map(), order = [];
+  const phoneK = g => { const d = g.phone.replace(/\D/g, ""), t = g.us ? d.slice(-10) : d; return t.length >= 10 && !/^(\d)\1+$/.test(t) ? "p:" + t : ""; };
+  gifts.forEach((g, i) => {
+    const id = groups[i];
+    let p = P.get(id);
+    if (!p) { P.set(id, p = { id, gifts: [], nameN: new Map(), keys: new Set(), lasts: new Set(), firsts: new Set(), students: new Set(), addrs: new Set(), claims: [] }); order.push(p); }
+    p.gifts.push(g);
+    if (g.email) p.keys.add("e:" + g.email);
+    const pk = phoneK(g); if (pk) p.keys.add(pk);
+    const nk = nameKey(g.name);
+    if (nk) { p.keys.add("n:" + nk); p.nameN.set(g.name, (p.nameN.get(g.name) || 0) + 1); }
+    if (g.student) p.students.add(g.student);
+    if (g.address) { const a = g.address.toLowerCase().replace(/[^a-z0-9]/g, ""); if (/\d/.test(a) && a.length >= 6) p.addrs.add(a + "|" + (g.zip || "").slice(0, 5)); }
+    const own = coupleOf(g.name, g.last);
+    if (own) { p.claims.push({ ...own, src: "name", label: g.name, owner: true }); p.lasts.add(own.last); p.firsts.add(own.a[0]); p.firsts.add(own.b[0]); }
+    else if (nk) { const w = nk.split(" "); p.lasts.add(w[w.length - 1]); p.firsts.add(w[0]); }
+    const disp = g.display && coupleOf(g.display, g.last);
+    if (disp) p.claims.push({ ...disp, src: "display", label: g.display });
+  });
+  for (const p of order) {
+    const nb = [...p.nameN].sort((a, b) => b[1] - a[1])[0];
+    p.name = nb ? nb[0] : (p.gifts[0].name || "(no name)");
+    p.total = sum(p.gifts, g => g.amt);
+  }
+  const byLast = new Map();
+  for (const p of order) for (const l of p.lasts) { if (!byLast.has(l)) byLast.set(l, []); byLast.get(l).push(p); }
+  // union-find over people
+  const up = new Map(order.map(p => [p.id, p.id])), find = k => { while (up.get(k) !== k) { up.set(k, up.get(up.get(k))); k = up.get(k); } return k; };
+  const pairKey = (a, b) => a < b ? a + "|" + b : b + "|" + a;
+  // decisions: the newest one for a pair wins
+  const keyIx = new Map();
+  for (const p of order) for (const k of p.keys) { if (!keyIx.has(k)) keyIx.set(k, new Set()); keyIx.get(k).add(p.id); }
+  // a stable handle for a person: a key only they have (an email first), or two keys together ("n:...&e:...")
+  const resolve = k => { let hit = null; for (const part of String(k).split("&")) { const s = keyIx.get(part); if (!s) return null; hit = hit ? new Set([...hit].filter(x => s.has(x))) : new Set(s); } return hit && hit.size === 1 ? [...hit][0] : null; };
+  const rank = k => k.startsWith("e:") ? 0 : k.startsWith("p:") ? 1 : 2;
+  for (const p of order) {
+    const ks = [...p.keys].sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
+    p.key = ks.find(k => keyIx.get(k).size === 1) || ks.flatMap(a => ks.filter(b => b > a).map(b => a + "&" + b)).find(k => resolve(k) === p.id) || "x:" + p.id;
+  }
+  const dec = new Map();
+  for (const d of [...(opts.decisions || [])].sort((x, y) => String(x.at).localeCompare(String(y.at)))) {
+    const a = resolve(d.a), b = resolve(d.b); if (!a || !b || a === b) continue;
+    if (d.v === "clear") dec.delete(pairKey(a, b)); else dec.set(pairKey(a, b), { ...d, ia: a, ib: b });
+  }
+  const apart = k => dec.get(k) && dec.get(k).v === "apart";
+  const edges = [], sugg = [];
+  const link = (a, b, why, src) => { if (a.id === b.id) return; const k = pairKey(a.id, b.id); if (apart(k)) return; edges.push({ a, b, why, src }); };
+  const suggest = (a, b, why) => { if (a.id === b.id) return; sugg.push({ a, b, why }); };
+  // couples named on a gift or in QuickBooks
+  const claims = [];
+  for (const p of order) for (const c of p.claims) claims.push({ ...c, from: p });
+  for (const c of opts.qb || []) claims.push({ last: c.last, a: c.a, b: c.b, src: "qb", label: c.label });
+  const whyOf = c => c.src === "qb" ? `TGA's QuickBooks lists them together as "${c.label}"` : c.src === "name" ? `a gift was given as "${c.label}"` : `a gift was signed "${c.label}"`;
+  for (const c of claims) {
+    const L = byLast.get(c.last) || [];
+    const side = alts => ({ exact: L.filter(p => alts.some(f => p.firsts.has(f))), close: L.filter(p => !alts.some(f => p.firsts.has(f)) && alts.some(f => [...p.firsts].some(x => firstClose(f, x)))) });
+    const isCouple = p => p.claims.some(x => x.owner);
+    const A = side(c.a), B = side(c.b);
+    // someone who gave as a couple with a different partner isn't this couple ("Dan & Leah" is not "Sam & Leah")
+    const fits = q => { const own = q.claims.filter(x => x.owner && x.last === c.last); if (!own.length || q === c.from) return true; const has = (xs, ys) => xs.some(f => ys.includes(f)); return own.some(x => (has(x.a, c.a) && has(x.b, c.b)) || (has(x.a, c.b) && has(x.b, c.a))); };
+    for (const S of [A, B]) { S.exact = S.exact.filter(fits); S.close = S.close.filter(fits); }
+    const anchor = [];
+    if (c.from && c.src === "name") anchor.push(c.from);
+    else if (c.from && c.from.lasts.has(c.last)) { /* signer is one of the two: found through the name match below */ }
+    else if (c.from && [...c.from.firsts].some(f => c.a.includes(f) || c.b.includes(f))) {
+      // signed with a married name the gift's own name doesn't carry ("Leah + Sam Cohen" from Leah Katz): a close call
+      for (const q of [...A.exact, ...B.exact]) if (q !== c.from) suggest(c.from, q, whyOf(c) + ", under another last name");
+    }
+    const sure = [...new Set([...anchor, ...A.exact, ...B.exact])];
+    if (A.exact.filter(p => !isCouple(p)).length > 1 || B.exact.filter(p => !isCouple(p)).length > 1) { // two people fit one name: let a person decide
+      const pool = [...new Set([...anchor, ...A.exact, ...B.exact])];
+      for (let i = 1; i < pool.length; i++) suggest(pool[0], pool[i], whyOf(c) + ", and more than one person fits a name");
+    } else for (let i = 1; i < sure.length; i++) link(sure[0], sure[i], whyOf(c), c.src);
+    const hub = sure[0];
+    if (hub) for (const q of [...A.close, ...B.close]) if (!sure.includes(q)) suggest(hub, q, whyOf(c) + `, with "${q.name}" spelled differently`);
+  }
+  // two people with one last name giving through a student with that name: likely her parents
+  const thru = new Map();
+  for (const p of order) for (const s of p.students) { const w = studentKey(s).split(" "), l = w[w.length - 1]; if (p.lasts.has(l)) { if (!thru.has(s)) thru.set(s, []); thru.get(s).push(p); } }
+  // only when they never gave in the same campaign: that is the husband-one-year, wife-the-next case
+  const campsOf = p => new Set(p.gifts.map(g => g.camp));
+  for (const [s, list] of thru) for (let i = 0; i < list.length; i++) for (let j = i + 1; j < list.length; j++) {
+    const ca = campsOf(list[i]); if ([...campsOf(list[j])].some(c => ca.has(c))) continue;
+    suggest(list[i], list[j], `both gave through ${s} and share her last name, in different years`);
+  }
+  // the same street address
+  const byAddr = new Map();
+  for (const p of order) for (const a of p.addrs) { if (!byAddr.has(a)) byAddr.set(a, []); byAddr.get(a).push(p); }
+  for (const [, list] of byAddr) { // an address under three last names or more is an office or a building, not a clue
+    if (new Set(list.flatMap(p => [...p.lasts])).size >= 3) continue;
+    for (let i = 1; i < list.length; i++) suggest(list[0], list[i], "the same street address");
+  }
+  // one last name, first names a letter or a nickname apart
+  for (const [, list] of byLast) {
     if (list.length > 80) continue;
     for (let i = 0; i < list.length; i++) for (let j = i + 1; j < list.length; j++) {
-      const A = list[i], B = list[j], fa = A.w.join(" "), fb = B.w.join(" ");
-      if (!fa || !fb) continue;
-      let why = "";
-      if (A.w.length !== B.w.length && (A.w.every(x => B.w.includes(x)) || B.w.every(x => A.w.includes(x)))) why = "one name holds the other (a couple and one of them?)";
-      else if (fa.length >= 4 && fb.length >= 4 && (editOne(fa, fb) || swapped(fa, fb))) why = "first names one letter apart";
-      if (why) out.push({ kind: "maybe", a: A.p, b: B.p, why });
+      const fa = [...list[i].firsts], fb = [...list[j].firsts];
+      if (fa.some(x => fb.some(y => firstClose(x, y)))) suggest(list[i], list[j], `first names close (${list[i].name} and ${list[j].name}); the same person or family?`);
     }
   }
-  return out;
+  // decisions a person made
+  const byId = new Map(order.map(p => [p.id, p]));
+  for (const d of dec.values()) if (d.v === "same") edges.push({ a: byId.get(d.ia), b: byId.get(d.ib), why: "confirmed on the Families tab", src: "you" });
+  for (const e of edges) { const ra = find(e.a.id), rb = find(e.b.id); if (ra !== rb) up.set(rb, ra); }
+  // what's left to confirm, one line per pair of families
+  const pend = new Map();
+  for (const s of sugg) {
+    const ra = find(s.a.id), rb = find(s.b.id); if (ra === rb || apart(pairKey(s.a.id, s.b.id))) continue;
+    const k = pairKey(ra, rb), e = pend.get(k) || { a: s.a, b: s.b, ra, rb, why: [] };
+    if (!e.why.includes(s.why)) e.why.push(s.why);
+    pend.set(k, e);
+  }
+  const famOf = new Map(order.map(p => [p.id, find(p.id)]));
+  const members = new Map();
+  for (const p of order) { const r = famOf.get(p.id); if (!members.has(r)) members.set(r, []); members.get(r).push(p); }
+  for (const m of members.values()) m.sort((a, b) => b.total - a.total);
+  const why = new Map();
+  for (const e of edges) { const r = famOf.get(e.a.id); if (!why.has(r)) why.set(r, []); why.get(r).push(e); }
+  const kept = [...dec.values()].filter(d => d.v === "apart").map(d => ({ ...d, pa: byId.get(d.ia), pb: byId.get(d.ib) }));
+  return { famOf, members, why, pending: [...pend.values()], kept, persons: order, byId };
+}
+// "Moshe & Rivka Cohen", or the names side by side when the last names differ
+function familyLabel(ms) {
+  if (ms.length === 1) return ms[0].name;
+  const own = ms.find(m => m.claims.some(c => c.owner));
+  const parts = ms.map(m => { const w = clean(m.name).split(" "); return { first: w.slice(0, -1).join(" ") || m.name, last: w.length > 1 ? w[w.length - 1] : "" }; });
+  const lasts = new Set(parts.map(x => x.last.toLowerCase()));
+  if (own && ms.length === 2) return own.name;
+  if (lasts.size === 1 && parts[0].last) {
+    if (ms.length === 2) return `${parts[0].first} & ${parts[1].first} ${parts[0].last}`;
+    return `${parts[0].last} family (${parts.map(x => x.first).join(", ")})`;
+  }
+  return ms.map(m => m.name).join(" & ");
 }
 // the current student most likely to reach a past donor: recent, larger giving through a student who is selling now
 function ownerFor(p, cur, active) {
@@ -503,7 +679,7 @@ async function openPack() {
     const aes = await crypto.subtle.deriveKey({ name: "HKDF", hash: "SHA-256", salt: unb64(pack.salt), info: enc("tga-analysis-pack-v1") }, hk, { name: "AES-GCM", length: 256 }, false, ["decrypt"]);
     const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv: unb64(pack.iv) }, aes, unb64(pack.ct));
     const data = JSON.parse(await gunzip(new Uint8Array(plain), pack.z !== false));
-    return { built: pack.built || data.built || "", tables: data.tables || [] };
+    return { built: pack.built || data.built || "", tables: data.tables || [], qb: data.qb || [] };
   } catch { return null; }
 }
 
@@ -524,7 +700,7 @@ function model() {
   if (ST.model && !ST.dirty) return ST.model;
   const tables = [...(ST.pack ? ST.pack.tables.map(t => ({ ...t, name: "Site data pack: " + t.name })) : []), ...ST.tables];
   // raffles only (Aaron, Dec 2): spring campaign files stay saved but are left out of every view
-  ST.model = build(raffleTables(tables), liveTable()); ST.dirty = false;
+  ST.model = build(raffleTables(tables), liveTable(), { qb: ST.pack ? ST.pack.qb : [], decisions: FAM.decs }); ST.dirty = false;
   const M = ST.model, raffles = M.camps.filter(c => c.kind === "raffle" && !c.summary);
   if (!ST.cur || !M.campByKey.has(ST.cur)) ST.cur = (raffles[raffles.length - 1] || M.camps[M.camps.length - 1] || {}).key || null;
   const cur = M.campByKey.get(ST.cur);
@@ -538,6 +714,133 @@ async function saveTables() {
   try { await idbSet("tables", await seal(ST.tables)); return true; } catch { return false; }
 }
 async function saveMarks() { try { await idbSet("marks", await seal(ST.marks)); } catch {} }
+/* ---------- Family decisions, shared between organizer desks ----------
+   A "same family" or "not the same" choice on the Families tab goes out as a signed
+   message on the desk's ntfy topic, its contents sealed to the organizer key (so the
+   public topic and the public repo carry no names). scripts/sync.mjs keeps every one
+   in data/families.log, and each desk reads that log plus the topic. */
+const FAM = { decs: [], seen: new Set(), queue: [], started: false };
+const CFG_A = (() => { try { return JSON.parse(document.getElementById("raffle-config").textContent); } catch { return null; } })();
+let FAM_KEYS = null;
+async function famKeys() {
+  if (FAM_KEYS) return FAM_KEYS;
+  const raw = signingKeyBytes(); if (!raw || !CFG_A) throw new Error("locked");
+  const pubXY = { kty: "EC", crv: "P-256", x: CFG_A.pub.x, y: CFG_A.pub.y, ext: true };
+  return FAM_KEYS = {
+    sign: await crypto.subtle.importKey("pkcs8", raw, { name: "ECDSA", namedCurve: "P-256" }, false, ["sign"]),
+    open: await crypto.subtle.importKey("pkcs8", raw, { name: "ECDH", namedCurve: "P-256" }, false, ["deriveBits"]),
+    verify: await crypto.subtle.importKey("jwk", pubXY, { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]),
+    to: await crypto.subtle.importKey("jwk", pubXY, { name: "ECDH", namedCurve: "P-256" }, false, []),
+  };
+}
+const FAM_INFO = "tga-family-decisions-v1";
+async function boxKey(bits, salt) {
+  const hk = await crypto.subtle.importKey("raw", bits, "HKDF", false, ["deriveKey"]);
+  return crypto.subtle.deriveKey({ name: "HKDF", hash: "SHA-256", salt, info: enc(FAM_INFO) }, hk, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+}
+async function sealToOrganizer(obj) {
+  const K = await famKeys();
+  const eph = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
+  const bits = await crypto.subtle.deriveBits({ name: "ECDH", public: K.to }, eph.privateKey, 256);
+  const salt = crypto.getRandomValues(new Uint8Array(16)), iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, await boxKey(bits, salt), enc(JSON.stringify(obj)));
+  const e = await crypto.subtle.exportKey("jwk", eph.publicKey);
+  return { x: e.x, y: e.y, s: b64(salt), iv: b64(iv), ct: b64(ct) };
+}
+async function openBox(box) {
+  const K = await famKeys();
+  const epk = await crypto.subtle.importKey("jwk", { kty: "EC", crv: "P-256", x: box.x, y: box.y, ext: true }, { name: "ECDH", namedCurve: "P-256" }, false, []);
+  const bits = await crypto.subtle.deriveBits({ name: "ECDH", public: epk }, K.open, 256);
+  const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv: unb64(box.iv) }, await boxKey(bits, unb64(box.s)), unb64(box.ct));
+  return JSON.parse(new TextDecoder().decode(plain));
+}
+const decId = d => [d.a, d.b, d.v, d.at].join("|");
+function famAdd(list) {
+  const have = new Set(FAM.decs.map(decId)); let n = 0;
+  for (const d of list || []) if (d && d.a && d.b && /^(same|apart|clear)$/.test(d.v) && d.at && !have.has(decId(d))) { FAM.decs.push({ a: d.a, b: d.b, v: d.v, at: d.at }); have.add(decId(d)); n++; }
+  return n;
+}
+// one signed line: signature, newline, {"kind":"fam","box":...}
+async function famRead(body) {
+  if (typeof body !== "string" || FAM.seen.has(body)) return 0;
+  const i = body.indexOf("\n"); if (i < 1) return 0;
+  try {
+    const K = await famKeys(), text = body.slice(i + 1);
+    if (!text.includes('"kind":"fam"')) return 0;
+    if (!await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, K.verify, unb64(body.slice(0, i)), enc(text))) return 0;
+    const m = JSON.parse(text); if (m.kind !== "fam" || !m.box) return 0;
+    FAM.seen.add(body);
+    const inner = await openBox(m.box);
+    return famAdd((inner.pairs || []).map(x => ({ ...x, at: x.at || inner.at })));
+  } catch { return 0; }
+}
+// the desk's shared Drive store, once it's connected: one record holding every choice, merged on each save
+const FAM_STORE_KEY = "analysis/families";
+const famStore = () => { try { return window.TGAStore && window.TGAStore.ready() ? window.TGAStore : null; } catch { return null; } };
+async function famStoreSync() {
+  const S = famStore(); if (!S) return 0;
+  let added = 0; FAM.storeOk = false;
+  try {
+    for (let tries = 0; tries < 4; tries++) {
+      const got = await S.get(FAM_STORE_KEY);
+      const theirs = got && got.value && Array.isArray(got.value.decs) ? got.value.decs : [];
+      added += famAdd(theirs);
+      const have = new Set(theirs.map(decId));
+      if (FAM.decs.every(d => have.has(decId(d)))) { FAM.storeOk = true; return added; } // the store has all of ours
+      const r = await S.put(FAM_STORE_KEY, { decs: FAM.decs }, got ? got.rev : undefined);
+      if (r && r.ok) { FAM.storeOk = true; return added; }
+      if (!r || r.code !== "conflict") break;
+    }
+  } catch {}
+  return added;
+}
+async function famSaveLocal() { try { await idbSet("famdec", await seal({ decs: FAM.decs, queue: FAM.queue })); } catch {} }
+const famTopic = () => CFG_A ? "https://ntfy.sh/" + CFG_A.topic : null;
+async function famFlush() {
+  const url = famTopic(); if (!url || !FAM.queue.length) return;
+  const left = [];
+  for (const body of FAM.queue) { try { const r = await fetch(url, { method: "POST", body }); if (!r.ok) left.push(body); } catch { left.push(body); } }
+  FAM.queue = left; await famSaveLocal();
+}
+// load what this device has, then what the other desks decided
+async function famStart() {
+  if (FAM.started) return; FAM.started = true;
+  try { const v = await idbGet("famdec"); if (v) { const o = await unseal(v); famAdd(o.decs); FAM.queue = o.queue || []; } } catch {}
+  let n = 0;
+  const logUrl = CFG_A && CFG_A.stateUrl ? CFG_A.stateUrl.replace(/state\.json$/, "data/families.log") : null;
+  if (logUrl) try { const r = await fetch(logUrl + "?t=" + Date.now(), { cache: "no-store" }); if (r.ok) for (const line of (await r.text()).split("\n")) if (line.trim()) n += await famRead(line.trim().replace("\\n", "\n")); } catch {}
+  const url = famTopic();
+  if (url) try { const r = await fetch(`${url}/json?poll=1&since=all`, { cache: "no-store" }); if (r.ok) for (const line of (await r.text()).split("\n")) { try { const m = JSON.parse(line); if (m.event === "message") n += await famRead(m.message); } catch {} } } catch {}
+  famFlush();
+  n += await famStoreSync();
+  if (n) { await famSaveLocal(); ST.dirty = true; render(); }
+}
+// record choices here at once, then send them to the other desks
+async function famDecide(pairs, v, note) {
+  const at = new Date().toISOString(), list = pairs.filter(([a, b]) => a && b && a !== b).map(([a, b]) => ({ a, b, v, at }));
+  if (!list.length) return;
+  famAdd(list); ST.dirty = true;
+  let sent = true;
+  try {
+    const K = await famKeys();
+    for (let i = 0; i < list.length;) {
+      let j = Math.min(list.length, i + 12), body;
+      for (;;) {
+        const text = JSON.stringify({ kind: "fam", box: await sealToOrganizer({ at, pairs: list.slice(i, j).map(({ a, b, v }) => ({ a, b, v })) }) });
+        body = b64(await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, K.sign, enc(text))) + "\n" + text;
+        if (enc(body).length <= 3900 || j - i === 1) break;
+        j = i + Math.max(1, Math.floor((j - i) / 2));
+      }
+      FAM.seen.add(body); FAM.queue.push(body); i = j;
+    }
+    await famFlush();
+    sent = !FAM.queue.length;
+  } catch { sent = false; }
+  if (famStore()) { await famStoreSync(); sent = sent || FAM.storeOk; }
+  await famSaveLocal();
+  toast((note || "Saved.") + (sent ? " Every organizer desk gets it." : " Saved on this device; it goes to the other desks once the connection is back."));
+  render();
+}
 async function loadDevice() {
   try { const t = await idbGet("tables"); if (t) ST.tables = await unseal(t); } catch { ST.tables = []; }
   try { const m = await idbGet("marks"); if (m) ST.marks = await unseal(m); } catch { ST.marks = {}; }
@@ -584,7 +887,7 @@ async function readFiles(files, opt = {}) {
 
 /* ---------- UI ---------- */
 const toast = msg => ST.ctx && ST.ctx.toast ? ST.ctx.toast(msg) : console.log(msg);
-const TABS = [["today", "How we're doing"], ["opps", "Opportunities"], ["contact", "Who to contact"], ["lists", "Student lists"], ["prizes", "Prizes and packages"], ["students", "Students"], ["history", "All campaigns"], ["data", "Data"]];
+const TABS = [["today", "How we're doing"], ["opps", "Opportunities"], ["contact", "Who to contact"], ["lists", "Student lists"], ["prizes", "Prizes and packages"], ["students", "Students"], ["history", "All campaigns"], ["families", "Families"], ["data", "Data"]];
 
 function shell() {
   ST.root.replaceChildren(
@@ -619,7 +922,9 @@ function render() {
   const cur = M.campByKey.get(ST.cur);
   $("anaWhat").textContent = M.gifts.length ? `${num(M.gifts.length)} gifts from ${num(M.people.length)} donors across ${M.camps.length} ${M.camps.length === 1 ? "campaign" : "campaigns"}` : "";
   if (!M.gifts.length && ST.tab !== "data") { body.replaceChildren(empty()); return; }
-  const views = { today: viewToday, opps: viewOpps, contact: viewContact, lists: viewLists, prizes: viewPrizes, students: viewStudents, history: viewHistory, data: viewData };
+  const fb = ST.root.querySelector('.ana-tab[data-k="families"]'), np = M.fam ? M.fam.pending.length : 0;
+  if (fb) fb.textContent = np ? `Families (${np} to confirm)` : "Families";
+  const views = { today: viewToday, opps: viewOpps, contact: viewContact, lists: viewLists, prizes: viewPrizes, students: viewStudents, history: viewHistory, families: viewFamilies, data: viewData };
   try { body.replaceChildren(...[].concat(views[ST.tab](M, cur))); }
   catch (err) { console.error(err); body.replaceChildren(el("div", { class: "notice bad", text: "Something in this view didn't work with the loaded files. The other views still do. Tell Claude what you clicked." })); }
 }
@@ -854,7 +1159,7 @@ function viewContact(M, cur) {
   const stuOf = r => r.owner ? [r.owner] : r.p.students;
   const students = [...new Set(rows.flatMap(stuOf))].sort((a, b) => a.localeCompare(b));
   const q = C.q.trim().toLowerCase();
-  rows = rows.filter(r => (!q || [r.p.name, r.p.email, r.p.phone, r.p.city, ...r.p.students].join(" ").toLowerCase().includes(q))
+  rows = rows.filter(r => (!q || [r.p.name, ...(r.p.names || []), ...(r.p.emails || [r.p.email]), ...(r.p.phoneList || []).map(x => x.phone), r.p.phone, r.p.city, ...r.p.students].join(" ").toLowerCase().includes(q))
     && (!C.student || stuOf(r).some(s => studentKey(s) === studentKey(C.student)))
     && (C.need === "any" || (C.need === "phone" ? r.p.phone : C.need === "email" ? r.p.email : (r.p.phone || r.p.email)))
     && (!C.hideDone || !ST.marks[r.p.id]));
@@ -899,17 +1204,24 @@ function viewContact(M, cur) {
   out.push(el("p", { class: "small muted", text: "Gave before: R and the year, so R25 is the 2025 raffle. Marks are kept on this device only." }));
   return out;
 }
+// a close call on the Families tab that touches this donor
+function famWaiting(p, M) { return M && M.fam && M.fam.pendFor.get(p) || []; }
+function famFlag(p, M) {
+  const w = famWaiting(p, M); if (!w.length) return null;
+  return el("div", { class: "ana-note" }, `Maybe the same family as ${w.slice(0, 2).map(o => o.name).join(" or ")}. `,
+    el("a", { href: "#", text: "Check on the Families tab", onclick: e => { e.preventDefault(); ST.tab = "families"; try { sessionStorage.setItem("tga-raffle:anaTab", "families"); } catch {} render(); } }));
+}
 function fmtPhone(p) { const d = p.phone.replace(/\D/g, ""); return p.us && d.length === 10 ? `(${d.slice(0, 3)}) ${d.slice(3, 6)}-${d.slice(6)}` : p.phone; }
 function telHref(p) { const d = p.phone.replace(/[^\d+]/g, ""); return "tel:" + (p.us && d.length === 10 ? "+1" + d : d); }
 function contactRow(r, M) {
   const p = r.p, mark = ST.marks[p.id];
   const first = (p.first || p.name).split(/\s+(and|&)\s+/i)[0];
   const subj = encodeURIComponent("TGA Chanukah Raffle"), bodyTxt = encodeURIComponent(`Hi ${first},\n\n`);
+  const phones = (p.phoneList || []).slice(0, 3), emails = (p.emails && p.emails.length ? p.emails : p.email ? [p.email] : []).slice(0, 3);
   const reach = el("div", { class: "ana-reach" },
-    p.phone ? el("a", { href: telHref(p), text: fmtPhone(p) }) : null,
-    p.phone && p.us ? el("a", { href: "sms:" + telHref(p).slice(4), class: "small", text: "Text" }) : null,
-    p.email ? el("a", { href: `mailto:${p.email}?subject=${subj}&body=${bodyTxt}`, text: p.email }) : null,
-    !p.phone && !p.email ? el("span", { class: "muted small", text: p.students[0] ? `No details on file; ask ${p.students[0]}` : "No details on file" }) : null);
+    ...phones.flatMap(ph => [el("a", { href: telHref(ph), text: fmtPhone(ph) }), ph.us ? el("a", { href: "sms:" + telHref(ph).slice(4), class: "small", text: "Text" }) : null]),
+    ...emails.map(e => el("a", { href: `mailto:${e}?subject=${subj}&body=${bodyTxt}`, text: e })),
+    !phones.length && !emails.length ? el("span", { class: "muted small", text: p.students[0] ? `No details on file; ask ${p.students[0]}` : "No details on file" }) : null);
   const btn = el("button", { type: "button", class: "btn small" + (mark ? " primary" : ""), text: mark ? `Reached ${shortDay(mark.at.slice(0, 10))}` : "Mark reached",
     onclick: async () => { if (ST.marks[p.id]) delete ST.marks[p.id]; else ST.marks[p.id] = { at: new Date().toISOString() }; await saveMarks(); render(); } });
   return el("tr", null,
@@ -917,7 +1229,9 @@ function contactRow(r, M) {
     td(el("span", { class: "small", text: history(p, M) })),
     td(el("span", { class: "small", text: r.ask })),
     td(el("div", { class: "small" }, r.owner ? el("strong", { text: r.owner }) : null, r.note ? el("div", { class: "ana-note", text: r.note }) : null,
-      el("div", { class: "muted", text: r.thru || p.students.slice(0, 2).join(", ") || "–" }), p.names && p.names.length ? el("div", { class: "muted", text: "Also as " + p.names.slice(0, 2).join(", ") }) : null)),
+      el("div", { class: "muted", text: r.thru || p.students.slice(0, 2).join(", ") || "–" }),
+      p.family ? el("div", { class: "muted", text: "One family: " + p.members.map(m => m.name).join(", ") }) : p.names && p.names.length ? el("div", { class: "muted", text: "Also as " + p.names.slice(0, 2).join(", ") }) : null,
+      famFlag(p, M))),
     td(reach), td(btn));
 }
 async function copy(text, ok) {
@@ -1083,7 +1397,7 @@ function viewOpps() {
   const who = r => r.owner ? r.owner : r.thru.length ? `Open (${r.thru.join(", ")} not selling)` : "Open";
   out.push(el("h3", { text: `Biggest ${y0} donors not in yet` }));
   out.push(table(["Donor", `${y0} $`, `Gave through in ${y0}`, "Who can reach them", "Contact"],
-    O.big.slice(0, 25).map(r => el("tr", null, td(r.p.name), td(money(r.pa), true), td(r.thru.join(", ") || "no student named"), td(who(r)), td(contactLine(r.p))))));
+    O.big.slice(0, 25).map(r => el("tr", null, td(el("div", null, r.p.name, famFlag(r.p, M))), td(money(r.pa), true), td(r.thru.join(", ") || "no student named"), td(who(r)), td(contactLine(r.p))))));
   if (O.less.length) {
     out.push(el("h3", { text: `In for less than ${y0}` }));
     out.push(table(["Donor", `${y0} $`, `${y1} $`, "Short by", `Through in ${y1}`],
@@ -1213,7 +1527,7 @@ function viewData(M) {
   }
   // how names were matched
   out.push(el("h3", { text: "How names were matched" }));
-  out.push(el("p", { class: "small muted", text: "Gifts are joined into one donor when they share an email or a phone number, or the same full name (titles like Mr. and Mrs. and \"and\" or \"&\" are ignored). Two people with the same name in different cities are kept apart. Student names typed differently across years are joined, and a \"Family\" label goes to the one student with that last name." }));
+  out.push(el("p", { class: "small muted", text: "Gifts are joined into one donor when they share an email or a phone number, or the same full name (titles like Mr. and Mrs. and \"and\" or \"&\" are ignored). Two people with the same name in different cities are kept apart. An office email or a phone used for three families or more doesn't join anyone. Donors are then joined into families (a husband and wife who give separately), with close calls on the Families tab. Student names typed differently across years are joined, and a \"Family\" label goes to the one student with that last name." }));
   const fix = M.studentFix || [];
   if (fix.length) out.push(el("h4", { text: "Student names joined" }), table(["As typed", "Counted as", "Why"], fix.map(f => el("tr", null, td(f.from), td(f.to), td(el("span", { class: "small", text: f.why }))))));
   const rv = M.review || [], label = { merged: "Joined", shared: "Joined, check", apart: "Kept apart", maybe: "Maybe the same" };
@@ -1226,6 +1540,81 @@ function viewData(M) {
   return out;
 }
 
+/* ----- Families ----- */
+// a husband who gave last year and a wife who gave this year are one family, so nobody calls him as if he'd stopped
+function viewFamilies(M) {
+  const F = M.fam, out = [], Q = ST.fam || (ST.fam = { q: "", show: 40 });
+  const keyOf = m => m.key;
+  const gaveText = p => history(p, M) || "–";
+  const who = p => el("div", { class: "ana-fam-side" },
+    el("strong", { text: p.name }),
+    p.members.length > 1 ? el("div", { class: "small", text: "People: " + p.members.map(m => m.name).join(", ") }) : p.names.length ? el("div", { class: "small muted", text: "Also as " + p.names.slice(0, 3).join(", ") }) : null,
+    el("div", { class: "small", text: "Gave: " + gaveText(p) }),
+    p.students.length ? el("div", { class: "small muted", text: "Through " + p.students.slice(0, 3).join(", ") }) : null,
+    el("div", { class: "small muted", text: contactLine(p) + (p.city ? " · " + p.city : "") }));
+  const contactShared = p => p.members.some(m => m.nameN.size > 1 && new Set([...m.nameN.keys()].map(n => nameKey(n).split(" ")[0])).size > 1);
+  const joined = M.people.filter(p => p.members.length > 1 || contactShared(p)).sort((a, b) => b.total - a.total);
+  out.push(el("p", { class: "small muted", text: "One family is one donor in every list here: gifts from a husband one year and his wife the next count together, so nobody is asked as if they'd stopped giving. Gifts that share a phone number or an email are always one family. Couples named on a gift (\"Moshe & Rivka Cohen\") or listed together in TGA's QuickBooks are joined on their own. Close calls wait below for you. What you choose here goes to every organizer desk." }));
+  out.push(el("div", { class: "stats" },
+    stat(num(F.pending.length), "to confirm", F.pending.length ? "warn" : ""),
+    stat(num(M.people.filter(p => p.members.length > 1).length), "families joined from two or more donors"),
+    stat(num(M.people.filter(contactShared).length), "share one phone or email under different names"),
+    stat(num(F.kept.length), "kept apart by you")));
+  // to confirm
+  out.push(el("h3", { text: F.pending.length ? `To confirm (${F.pending.length})` : "Nothing to confirm" }));
+  if (F.pending.length) out.push(el("p", { class: "small muted", text: "Each one is two donors that might be one family. Same family joins them everywhere; Not the same keeps them apart and stops asking." }));
+  for (const x of F.pending) {
+    const cross = [];
+    for (const a of x.fa.members) for (const b of x.fb.members) cross.push([keyOf(a), keyOf(b)]);
+    out.push(el("div", { class: "ana-fam" },
+      el("div", { class: "ana-fam-pair" }, who(x.fa), el("div", { class: "ana-fam-and", text: "and" }), who(x.fb)),
+      el("div", { class: "small" }, el("strong", { text: "Clues: " }), x.why.join("; ") + "."),
+      el("div", { class: "row" },
+        el("button", { class: "btn primary small", type: "button", text: "Same family", onclick: () => famDecide([[keyOf(x.a), keyOf(x.b)]], "same", `${x.fa.name} and ${x.fb.name} are one family now.`) }),
+        el("button", { class: "btn small", type: "button", text: "Not the same", onclick: () => famDecide(cross, "apart", `${x.fa.name} and ${x.fb.name} stay apart.`) }))));
+  }
+  // joined
+  out.push(el("h3", { text: `Families joined (${num(joined.length)})` }));
+  out.push(el("p", { class: "small muted", text: "Why each was joined is under it. If one is wrong, Split off takes that person out of the family." }));
+  const search = el("input", { type: "search", placeholder: "Find a name, email or phone", value: Q.q, "aria-label": "Find a family", style: "flex:1;min-width:200px" });
+  search.addEventListener("input", () => { Q.q = search.value; Q.show = 40; const pos = search.selectionStart; render(); const s2 = ST.root.querySelector('.ana-body input[type="search"]'); if (s2) { s2.focus(); try { s2.setSelectionRange(pos, pos); } catch {} } });
+  out.push(el("div", { class: "row" }, search));
+  const q = Q.q.trim().toLowerCase();
+  const list = joined.filter(p => !q || [p.name, ...p.names, ...p.emails, ...(p.phoneList || []).map(x => x.phone)].join(" ").toLowerCase().includes(q));
+  for (const p of list.slice(0, Q.show)) {
+    const reasons = [...new Set(p.famWhy.map(e => e.why))];
+    if (contactShared(p)) reasons.unshift("the same phone or email was used under different names");
+    out.push(el("div", { class: "ana-fam" },
+      el("div", { class: "row", style: "justify-content:space-between;align-items:baseline" }, el("strong", { text: p.name }), el("span", { class: "small muted", text: "Gave: " + gaveText(p) })),
+      p.members.length > 1 ? el("div", { class: "ana-fam-members" }, p.members.map(m => el("div", { class: "row small", style: "justify-content:space-between" },
+        el("span", null, el("strong", { text: m.name }), " · " + [...new Set(m.gifts.map(g => g.email).filter(Boolean))].concat([...new Set(m.gifts.map(g => g.phone).filter(Boolean))]).slice(0, 3).join(" · ")),
+        el("button", { class: "btn small", type: "button", text: "Split off", onclick: () => famDecide(p.members.filter(o => o !== m).map(o => [keyOf(m), keyOf(o)]), "apart", `${m.name} is split off from ${p.name}.`) })))) :
+        el("div", { class: "small muted", text: "Names: " + [p.name, ...p.names].join(", ") + " · " + contactLine(p) }),
+      el("div", { class: "small muted", text: "Why: " + reasons.join("; ") + "." })));
+  }
+  if (list.length > Q.show) out.push(el("div", { class: "row" }, el("button", { class: "btn", type: "button", text: `Show more (${num(list.length - Q.show)} left)`, onclick: () => { Q.show += 40; render(); } })));
+  // by hand
+  out.push(el("h3", { text: "Join two donors by hand" }));
+  out.push(el("p", { class: "small muted", text: "For a family the clues missed. Pick both names from the list." }));
+  const opts = F.persons.filter(m => m.name).map(m => ({ label: `${m.name}${m.gifts[0] && m.gifts[0].city ? " (" + m.gifts[0].city + ")" : ""}`, key: m.key }));
+  const seenL = new Map(); for (const o of opts) { let l = o.label, i = 2; while (seenL.has(l)) l = `${o.label} #${i++}`; o.label = l; seenL.set(l, o.key); }
+  const dl = el("datalist", { id: "anaFamNames" }, opts.map(o => el("option", { value: o.label })));
+  const i1 = el("input", { list: "anaFamNames", placeholder: "First donor", "aria-label": "First donor", style: "flex:1;min-width:180px" });
+  const i2 = el("input", { list: "anaFamNames", placeholder: "Second donor", "aria-label": "Second donor", style: "flex:1;min-width:180px" });
+  out.push(dl, el("div", { class: "row" }, i1, i2, el("button", { class: "btn", type: "button", text: "Join", onclick: () => {
+    const a = seenL.get(i1.value.trim()), b = seenL.get(i2.value.trim());
+    if (!a || !b) { toast("Pick both names from the list."); return; }
+    if (a === b) { toast("That's the same donor twice."); return; }
+    famDecide([[a, b]], "same", `${i1.value.trim()} and ${i2.value.trim()} are one family now.`);
+  } })));
+  // kept apart
+  if (F.kept.length) {
+    out.push(el("h3", { text: `Kept apart (${F.kept.length})` }));
+    out.push(table(["One", "Other", "Since", ""], F.kept.filter(d => d.pa && d.pb).map(d => el("tr", null, td(d.pa.name), td(d.pb.name), td(shortDay(String(d.at).slice(0, 10))),
+      td(el("button", { class: "btn small", type: "button", text: "Undo", onclick: () => famDecide([[d.pa.key, d.pb.key]], "clear", `${d.pa.name} and ${d.pb.name} can be matched again.`) }))))));
+  }
+  return out;
+}
 /* ---------- Hooks used by the desk ---------- */
 window.TGAAnalysis = {
   async mount(root, ctx) {
@@ -1236,12 +1625,13 @@ window.TGAAnalysis = {
     await loadDevice();
     if (!ST.packTried) { ST.packTried = true; ST.pack = await openPack(); }
     ST.loaded = true; shell(); render();
+    famStart();
   },
   shown() { render(); },
   // the desk's one upload button: every file feeds the analysis, and this year's raffle also loads the Draw desk
   async upload(files) { if (!ST.loaded) return null; return readFiles(files, { quiet: true }); },
   liveChanged() { ST.dirty = true; if (ST.root && ST.root.offsetParent !== null) render(); },
-  reset() { Object.assign(ST, { tables: [], pack: null, packTried: false, model: null, dirty: true, marks: {}, loaded: false, root: null }); DEV_KEY = null; },
+  reset() { Object.assign(ST, { tables: [], pack: null, packTried: false, model: null, dirty: true, marks: {}, loaded: false, root: null }); DEV_KEY = null; FAM_KEYS = null; Object.assign(FAM, { decs: [], seen: new Set(), queue: [], started: false }); },
   _core: { parseWhen, trimTable, giftsFrom, build, segment, series, anchorDay, launchDay, perkKind, ticketsFor, suggestAsk, kinds, tickets, nameKey, ownerFor, activeStudents, thruText, giftTickets, short, raffleTables, studentLists, contactLine, opportunities },
 };
 })();

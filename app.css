@@ -522,3 +522,11 @@ details summary { cursor: pointer; font-weight: 600; font-size: 14px; }
 td.neg { color: #b42318; }
 /* the winner's phone and email, shown only on the draw controller */
 .st-contact { margin-top: 4px; font-size: 13px; color: var(--stage-ink); opacity: .85; }
+.ana-fam { border: 1px solid var(--line); border-radius: 10px; padding: 12px; background: var(--surface); display: grid; gap: 8px; min-width: 0; }
+.ana-fam-pair { display: grid; grid-template-columns: 1fr auto 1fr; gap: 12px; align-items: start; }
+.ana-fam-side { display: grid; gap: 2px; min-width: 0; word-break: break-word; }
+.ana-fam-and { color: var(--muted); font-size: 13px; padding-top: 2px; }
+.ana-fam-members { display: grid; gap: 4px; }
+.ana-fam-members .row { align-items: center; gap: 8px; flex-wrap: wrap; }
+.ana-body input[list] { font: inherit; font-size: 14px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: var(--ink); max-width: 100%; }
+@media (max-width: 640px) { .ana-fam-pair { grid-template-columns: 1fr; } .ana-fam-and { padding: 0; } }

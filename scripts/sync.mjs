@@ -21,15 +21,20 @@ const curState = cur ? await read(cur) : null;
 
 const res = await fetch(`https://ntfy.sh/${cfg.topic}/json?poll=1&since=all`);
 let best = null, bestBody = null, newest = 0;
+// family decisions from the Families tab: sealed to the organizer key, kept for good in data/families.log
+const famLog = "data/families.log", famHave = new Set(fs.existsSync(famLog) ? fs.readFileSync(famLog, "utf8").split("\n").filter(Boolean) : []), famNew = [];
 for (const line of (await res.text()).split("\n")) {
   if (!line.trim()) continue;
   let m; try { m = JSON.parse(line); } catch { continue; }
   if (m.event !== "message" || !m.message) continue;
   const p = await read(m.message);
+  if (p && p.kind === "fam" && p.box && !m.message.includes("\r") && !famHave.has(m.message.replace(/\n/, "\\n"))) { const line = m.message.replace(/\n/, "\\n"); famHave.add(line); famNew.push(line); continue; }
   if (!p || p.kind !== "state") continue;
   newest = Math.max(newest, (m.time || 0) * 1000);
   if (!best || p.ver > best.ver) { best = p; bestBody = m.message; }
 }
+
+if (famNew.length) { fs.mkdirSync("data", { recursive: true }); fs.appendFileSync(famLog, famNew.join("\n") + "\n"); console.log("Saved family decisions:", famNew.length); }
 
 if (best && (!curState || best.ver > curState.ver)) {
   fs.writeFileSync("state.json", bestBody + "\n");

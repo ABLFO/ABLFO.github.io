@@ -1,6 +1,7 @@
 // Seals campaign donation tables to the organizer key, for the Campaign analysis tab.
 // Usage: node scripts/pack-analysis.mjs tables.json [index.html] > data/analysis.pack
-// tables.json is [{ name, header: [...], rows: [[...], ...] }, ...], already trimmed to the columns the tab uses.
+// tables.json is [{ name, header: [...], rows: [[...], ...] }, ...], already trimmed to the columns the tab uses,
+// or { tables: [...], qb: [...] } where qb is TGA's QuickBooks couples ({ last, a: [first], b: [first], label }).
 // Only the holder of the organizer password can open the result: the browser derives the
 // key from the organizer signing key that the password unlocks. Never commit tables.json.
 import fs from "fs";
@@ -11,9 +12,10 @@ const html = fs.readFileSync(indexPath, "utf8");
 const cfg = JSON.parse(html.match(/<script id="raffle-config" type="application\/json">([\s\S]*?)<\/script>/)[1]);
 const { subtle, getRandomValues } = globalThis.crypto;
 const b64 = u => Buffer.from(u).toString("base64");
-const tables = JSON.parse(fs.readFileSync(tablesPath, "utf8"));
+const input = JSON.parse(fs.readFileSync(tablesPath, "utf8"));
+const tables = Array.isArray(input) ? input : input.tables, qb = Array.isArray(input) ? [] : input.qb || [];
 const built = new Date().toISOString().slice(0, 10);
-const plain = zlib.gzipSync(Buffer.from(JSON.stringify({ built, tables })));
+const plain = zlib.gzipSync(Buffer.from(JSON.stringify({ built, tables, qb })));
 const pub = await subtle.importKey("jwk", { ...cfg.pub, ext: true }, { name: "ECDH", namedCurve: "P-256" }, false, []);
 const eph = await subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
 const bits = await subtle.deriveBits({ name: "ECDH", public: pub }, eph.privateKey, 256);

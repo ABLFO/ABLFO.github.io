@@ -242,7 +242,9 @@ async function ingest(body) {
     return;
   }
   if (p.kind === "state" && p.ver > (STATE.ver || 0)) {
-    STATE = { ver: p.ver, results: applyCorrections(p.results || []), live: p.live || null };
+    const results = await unpackResults(p);
+    if (!results || p.ver <= (STATE.ver || 0)) return;   // a browser that can't unpack keeps the last state it could read
+    STATE = { ver: p.ver, results: applyCorrections(results), live: p.live || null };
     store.set("lastState", body);
     listeners.forEach(fn => { try { fn(); } catch {} });
   }
@@ -277,6 +279,36 @@ async function republishIfStale() {
   if (!body || Date.now() - FEED.lastAt < 3 * 60 * 60e3) return;
   try { const r = await fetch(NTFY, { method: "POST", body }); if (r.ok) FEED.lastAt = Date.now(); } catch {}
 }
+/* The whole state has to fit one ntfy message (4 KB). By Night 6 the plain list of results filled it, so confirming
+   the Night 6 winner was refused as too big (Dec 10). Now the results go out plain while they fit, else as columns
+   (the field names once, then one row per result), else as those columns compressed. Every page reads all three. */
+const STATE_ROOM = 3990 - 100;   // the signature and its line break take under 100 bytes
+const fitsOne = payload => encUtf8(JSON.stringify(payload)).length <= STATE_ROOM;
+async function zipText(text, unzip) {
+  const Ctor = unzip ? window.DecompressionStream : window.CompressionStream;
+  const input = unzip ? unb64(text) : encUtf8(text);
+  const out = await new Response(new Blob([input]).stream().pipeThrough(new Ctor("deflate-raw"))).arrayBuffer();
+  return unzip ? new TextDecoder().decode(out) : b64(out);
+}
+async function packState(base, results) {
+  const plain = { ...base, results };
+  if (fitsOne(plain)) return plain;
+  const k = [...new Set(results.flatMap(r => Object.keys(r)))];
+  const rc = { k, r: results.map(r => k.map(f => r[f] === undefined ? null : r[f])) };
+  const cols = { ...base, rc };
+  if (fitsOne(cols) || !window.CompressionStream) return cols;
+  return { ...base, rz: await zipText(JSON.stringify(rc), false) };
+}
+async function unpackResults(p) {
+  if (Array.isArray(p.results)) return p.results;
+  let rc = p.rc;
+  if (!rc && typeof p.rz === "string") {
+    if (!window.DecompressionStream) return null;
+    try { rc = JSON.parse(await zipText(p.rz, true)); } catch { return null; }
+  }
+  if (!rc || !Array.isArray(rc.k) || !Array.isArray(rc.r)) return [];
+  return rc.r.map(row => { const o = {}; rc.k.forEach((f, i) => { if (row[i] !== null && row[i] !== undefined) o[f] = row[i]; }); return o; });
+}
 async function publishState(mutate) {
   if (!SIGNER) return { ok: false, code: "locked" };
   const next = JSON.parse(JSON.stringify(STATE));
@@ -293,7 +325,7 @@ async function publishState(mutate) {
         await post({ kind: "tickets", id: live.id, part: i, of: parts.length, ...parts[i] });
       }
     }
-    await post({ kind: "state", ver: Math.max(Date.now(), (STATE.ver || 0) + 1), results: next.results || [], live });
+    await post(await packState({ kind: "state", ver: Math.max(Date.now(), (STATE.ver || 0) + 1), live }, next.results || []));
     return { ok: true };
   } catch (e) { return { ok: false, code: (e && e.code) || "upstream_error" }; }
 }
